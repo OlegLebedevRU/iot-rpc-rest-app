@@ -9,12 +9,12 @@ import pytest
 # ---------------------------------------------------------------------------
 # Helpers imported from the module under test
 # ---------------------------------------------------------------------------
-
 from core.config import (
     FastStreamConfig,
-    mask_amqp_url,
     _rewrite_amqp_host,
+    mask_amqp_url,
 )
+from pydantic import AmqpDsn
 
 # ===========================================================================
 # mask_amqp_url
@@ -98,7 +98,7 @@ class TestRewriteAmqpHost:
 # ===========================================================================
 
 
-EXTERNAL_URL = "amqp://user:pass@dev.leo4.ru:5672//"
+EXTERNAL_URL = "amqp://user:pass@external.example.test:5672//"
 LOCAL_RABBITMQ_URL = "amqp://user:pass@rabbitmq:5672//"
 LOCALHOST_URL = "amqp://user:pass@localhost:5672//"
 
@@ -106,7 +106,7 @@ LOCALHOST_URL = "amqp://user:pass@localhost:5672//"
 class TestFastStreamConfigRewrite:
     def test_external_host_rewritten_to_compose_host(self):
         cfg = FastStreamConfig(
-            url=EXTERNAL_URL,
+            url=AmqpDsn(EXTERNAL_URL),
             rewrite_external_host_to_compose=True,
             compose_host="rabbitmq",
             compose_port=5672,
@@ -116,7 +116,7 @@ class TestFastStreamConfigRewrite:
 
     def test_external_host_port_rewritten(self):
         cfg = FastStreamConfig(
-            url="amqp://user:pass@dev.leo4.ru:9999//",
+            url=AmqpDsn("amqp://user:pass@external.example.test:9999//"),
             rewrite_external_host_to_compose=True,
             compose_host="rabbitmq",
             compose_port=5672,
@@ -125,7 +125,7 @@ class TestFastStreamConfigRewrite:
 
     def test_allowlisted_host_not_rewritten_rabbitmq(self):
         cfg = FastStreamConfig(
-            url=LOCAL_RABBITMQ_URL,
+            url=AmqpDsn(LOCAL_RABBITMQ_URL),
             rewrite_external_host_to_compose=True,
         )
         assert "rabbitmq" in str(cfg.url)
@@ -134,14 +134,14 @@ class TestFastStreamConfigRewrite:
 
     def test_allowlisted_host_not_rewritten_localhost(self):
         cfg = FastStreamConfig(
-            url=LOCALHOST_URL,
+            url=AmqpDsn(LOCALHOST_URL),
             rewrite_external_host_to_compose=True,
         )
         assert "localhost" in str(cfg.url)
 
     def test_credentials_preserved_after_rewrite(self):
         cfg = FastStreamConfig(
-            url=EXTERNAL_URL,
+            url=AmqpDsn(EXTERNAL_URL),
             rewrite_external_host_to_compose=True,
         )
         url_str = str(cfg.url)
@@ -150,21 +150,21 @@ class TestFastStreamConfigRewrite:
 
     def test_vhost_preserved_after_rewrite(self):
         cfg = FastStreamConfig(
-            url="amqp://u:p@external.example.com:5672/myvhost",
+            url=AmqpDsn("amqp://u:p@external.example.com:5672/myvhost"),
             rewrite_external_host_to_compose=True,
         )
         assert "myvhost" in str(cfg.url)
 
     def test_rewrite_disabled(self):
         cfg = FastStreamConfig(
-            url=EXTERNAL_URL,
+            url=AmqpDsn(EXTERNAL_URL),
             rewrite_external_host_to_compose=False,
         )
-        assert "dev.leo4.ru" in str(cfg.url)
+        assert "external.example.test" in str(cfg.url)
 
     def test_custom_compose_host(self):
         cfg = FastStreamConfig(
-            url=EXTERNAL_URL,
+            url=AmqpDsn(EXTERNAL_URL),
             rewrite_external_host_to_compose=True,
             compose_host="my-rmq-service",
             compose_port=5673,
@@ -177,7 +177,7 @@ class TestFastStreamConfigRewrite:
 
         with caplog.at_level(logging.INFO, logger="core.config"):
             FastStreamConfig(
-                url="amqp://admin:topsecret@external.host:5672//",
+                url=AmqpDsn("amqp://admin:topsecret@external.host:5672//"),
                 rewrite_external_host_to_compose=True,
             )
         for record in caplog.records:
@@ -329,100 +329,40 @@ async def test_delay_bounded_by_max_delay():
 
 
 @pytest.mark.anyio
-async def test_lifespan_shutdown_calls_broker_stop():
-    """Verify lifespan shutdown calls broker.stop() instead of broker.close()."""
-    from create_api_app import lifespan
-    from fastapi import FastAPI
+@pytest.mark.parametrize(
+    ("method", "failure"),
+    [("stop", None), ("stop", ConnectionError()), ("close", None)],
+)
+async def test_lifespan_owns_single_start_and_cleanup(method, failure):
+    from types import SimpleNamespace
 
-    app = FastAPI()
-    mock_broker = AsyncMock()
-    mock_broker.stop = AsyncMock()
-    # Ensure broker has NO close attribute (mirroring FastStream RabbitBroker)
-    if hasattr(mock_broker, "close"):
-        del mock_broker.close
+    import create_api_app as api
 
+    shutdown = AsyncMock(side_effect=failure)
+    broker = SimpleNamespace(start=AsyncMock(), **{method: shutdown})
+    app = api.create_app()
     with (
-        patch("create_api_app._start_broker_with_retry", new_callable=AsyncMock),
-        patch("create_api_app.declare_x_q", new_callable=AsyncMock),
-        patch(
-            "create_api_app._sync_rmq_device_definitions_on_startup",
-            new_callable=AsyncMock,
+        patch.object(api, "declare_x_q", new_callable=AsyncMock),
+        patch.object(
+            api, "_sync_rmq_device_definitions_on_startup", new_callable=AsyncMock
         ),
-        patch("create_api_app.fs_router") as mock_router,
-        patch("create_api_app.db_helper") as mock_db,
+        patch.object(api, "redis_helper", AsyncMock()),
+        patch.object(api, "db_helper", AsyncMock()) as db,
+        patch.object(api.fs_router.broker, "start", new_callable=AsyncMock) as extra,
+        patch.object(api, "fs_router", SimpleNamespace(broker=broker)),
     ):
-        mock_router.broker = mock_broker
-        mock_db.dispose = AsyncMock()
-
-        async with lifespan(app):
-            pass
-
-    mock_broker.stop.assert_awaited_once()
+        async with app.router.lifespan_context(app):
+            broker.start.assert_awaited_once()
+            extra.assert_not_awaited()
+        shutdown.assert_awaited_once()
+        db.dispose.assert_awaited_once()
 
 
-@pytest.mark.anyio
-async def test_lifespan_shutdown_handles_broker_stop_exception():
-    """Verify that exceptions raised during broker.stop() do not crash the app shutdown."""
-    from create_api_app import lifespan
-    from fastapi import FastAPI
+def test_monitor_detects_missing_sessions_and_consumers():
+    from core.topologys.declare import missing_consumers
 
-    app = FastAPI()
-    mock_broker = AsyncMock()
-    mock_broker.stop = AsyncMock(side_effect=ConnectionError("broker connection lost"))
-    if hasattr(mock_broker, "close"):
-        del mock_broker.close
-
-    with (
-        patch("create_api_app._start_broker_with_retry", new_callable=AsyncMock),
-        patch("create_api_app.declare_x_q", new_callable=AsyncMock),
-        patch(
-            "create_api_app._sync_rmq_device_definitions_on_startup",
-            new_callable=AsyncMock,
-        ),
-        patch("create_api_app.fs_router") as mock_router,
-        patch("create_api_app.db_helper") as mock_db,
-    ):
-        mock_router.broker = mock_broker
-        mock_db.dispose = AsyncMock()
-
-        # Should complete cleanly without raising ConnectionError
-        async with lifespan(app):
-            pass
-
-    mock_broker.stop.assert_awaited_once()
-
-
-@pytest.mark.anyio
-async def test_lifespan_shutdown_fallback_to_close():
-    """Verify fallback to broker.close() if broker only defines close()."""
-    from create_api_app import lifespan
-    from fastapi import FastAPI
-
-    app = FastAPI()
-
-    class LegacyBroker:
-        def __init__(self):
-            self.closed = False
-
-        async def close(self):
-            self.closed = True
-
-    legacy_broker = LegacyBroker()
-
-    with (
-        patch("create_api_app._start_broker_with_retry", new_callable=AsyncMock),
-        patch("create_api_app.declare_x_q", new_callable=AsyncMock),
-        patch(
-            "create_api_app._sync_rmq_device_definitions_on_startup",
-            new_callable=AsyncMock,
-        ),
-        patch("create_api_app.fs_router") as mock_router,
-        patch("create_api_app.db_helper") as mock_db,
-    ):
-        mock_router.broker = legacy_broker
-        mock_db.dispose = AsyncMock()
-
-        async with lifespan(app):
-            pass
-
-    assert legacy_broker.closed is True
+    missing = missing_consumers(
+        [{"vhost": "/", "user": "portal_files_v1"}], [{"queue": {"name": "evt"}}]
+    )
+    assert {"portal_watch_v1", "portal.watch.*", "app1.internal.rpc.wake"} <= missing
+    assert not missing & {"portal_files_v1", "evt"}

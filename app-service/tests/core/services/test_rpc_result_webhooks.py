@@ -5,10 +5,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy.dialects import postgresql
-
 from core.integrations.webhooks import Webhook, WebhookConfig
 from core.services import rpc_result_webhooks as worker
+from sqlalchemy.dialects import postgresql
 
 
 def setup_delivery(monkeypatch, *, attempts=0, error=None, active=True, expired=False):
@@ -26,7 +25,7 @@ def setup_delivery(monkeypatch, *, attempts=0, error=None, active=True, expired=
         org_id=4, headers={}, url="https://example.test/hook", is_active=active
     )
     row = (delivery, result, task, webhook, now)
-    session = SimpleNamespace(
+    session = AsyncMock(
         execute=AsyncMock(return_value=SimpleNamespace(one_or_none=lambda: row))
     )
     client = AsyncMock()
@@ -118,3 +117,31 @@ async def test_existing_http_client_retries_503_then_succeeds(monkeypatch):
         assert (await client.send({})).status_code == 200
         assert client.client.post.await_count == 3
     assert [call.args[0] for call in sleep.await_args_list] == [0.5, 1.0]
+
+
+@pytest.mark.anyio
+async def test_delayed_wake_after_commit_only(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from core import worker_wake as wake
+
+    session = MagicMock()
+    session.__aenter__.return_value = session
+    monkeypatch.setattr(
+        wake.db_helper, "session_factory", MagicMock(return_value=session)
+    )
+    publish = AsyncMock()
+    monkeypatch.setattr(wake.fs_router.broker, "publish", publish)
+    due = datetime(2026, 1, 1, 0, 0, 0, 1, tzinfo=UTC)
+    deliver = AsyncMock(side_effect=[due, False, due])
+    assert await wake.drain(wake.RPC, deliver) == 15
+    publish.assert_awaited_once()
+    assert publish.await_args is not None
+    assert publish.await_args.kwargs["headers"] == {
+        "x-opt-delivery-time": 1767225600001
+    }
+    assert wake.wake_queue(wake.RPC).arguments["x-queue-type"] == "quorum"
+    session.begin.return_value.__aexit__.side_effect = OSError()
+    with pytest.raises(OSError):
+        await wake.drain(wake.RPC, deliver)
+    publish.assert_awaited_once()

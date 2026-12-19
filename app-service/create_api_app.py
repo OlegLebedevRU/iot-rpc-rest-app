@@ -2,13 +2,17 @@ import asyncio
 import importlib
 import logging
 import random
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager, contextmanager
+from typing import cast
+
+from aio_pika.exceptions import CONNECTION_EXCEPTIONS
 
 # Импортируем маршруты и конфигурацию
 from api import router as api_router
 from apscheduler.jobstores.memory import MemoryJobStore
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 # Импортируем теги и константы из нового файла
@@ -26,7 +30,7 @@ from core.services.rpc_result_webhooks import delivery_loop
 from core.services.terminal_inventory_delivery import (
     delivery_loop as inventory_delivery_loop,
 )
-from core.topologys.declare import declare_x_q
+from core.topologys.declare import check_consumers, declare_x_q
 from fastapi import FastAPI
 from fastapi.openapi.docs import (
     get_redoc_html,
@@ -66,31 +70,13 @@ SUMMARY = """
 """
 
 
-# Connection exceptions that are worth retrying (network / broker not ready).
-# We try to import aio_pika-specific errors; fall back gracefully if absent.
-_RETRYABLE_EXCEPTIONS: tuple[type[BaseException], ...] = (
-    TimeoutError,
-    asyncio.TimeoutError,
-    OSError,
-    ConnectionError,
-    Exception,
-)
-try:
-    import aio_pika.exceptions  # type: ignore[import]
-
-    _RETRYABLE_EXCEPTIONS = _RETRYABLE_EXCEPTIONS + (
-        aio_pika.exceptions.AMQPConnectionError,
-    )
-except ImportError, AttributeError:
-    pass
-try:
-    import aiormq.exceptions  # type: ignore[import]
-
-    _RETRYABLE_EXCEPTIONS = _RETRYABLE_EXCEPTIONS + (
-        aiormq.exceptions.AMQPConnectionError,
-    )
-except ImportError, AttributeError:
-    pass
+@contextmanager
+def _isolated(job: str):
+    """Keep independent maintenance jobs running without leaking endpoint URLs."""
+    try:
+        yield
+    except Exception as exc:  # noqa: BLE001 - individual jobs fail independently
+        log.warning("%s failed: %s", job, type(exc).__name__)
 
 
 def _registered_subscriber_count() -> int:
@@ -141,7 +127,7 @@ async def _start_broker_with_retry() -> None:
                 masked_url,
             )
             return
-        except _RETRYABLE_EXCEPTIONS as exc:
+        except CONNECTION_EXCEPTIONS as exc:
             attempt += 1
             exhausted = (max_retries >= 0) and (attempt >= max_retries)
             if exhausted:
@@ -167,26 +153,13 @@ async def _start_broker_with_retry() -> None:
 
 
 async def _rmq_topology_watchdog() -> None:
-    """Periodically re-declare RabbitMQ topology after runtime broker restarts.
-
-    aio-pika robust connections restore consumers after reconnect, but non-durable
-    queues/bindings can be lost when the broker is restarted from a clean or
-    partially restored state.  Re-declaration is idempotent and keeps consumers'
-    queues available without requiring an app restart.
-    """
+    """Restore bindings and detect disconnected services without logging client data."""
     interval = settings.faststream.topology_watchdog_interval
     while True:
         await asyncio.sleep(interval)
-        try:
+        with _isolated("RabbitMQ topology watchdog"):
             await declare_x_q()
-            log.info(
-                "RabbitMQ topology watchdog completed; registered_subscribers=%d",
-                _registered_subscriber_count(),
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            log.warning("RabbitMQ topology watchdog failed; will retry: %s", exc)
+            await check_consumers()
 
 
 async def _sync_rmq_device_definitions_on_startup() -> None:
@@ -202,23 +175,22 @@ async def _sync_rmq_device_definitions_on_startup() -> None:
 
     for attempt in range(1, _RMQ_DEFINITIONS_SYNC_ATTEMPTS + 1):
         try:
-            async with db_helper.session_factory() as session:
-                async with session.begin():
-                    lock_acquired = await session.scalar(
-                        text("SELECT pg_try_advisory_xact_lock(:lock_key)"),
-                        {"lock_key": _RMQ_DEFINITIONS_SYNC_LOCK_KEY},
+            async with db_helper.session_factory() as session, session.begin():
+                lock_acquired = await session.scalar(
+                    text("SELECT pg_try_advisory_xact_lock(:lock_key)"),
+                    {"lock_key": _RMQ_DEFINITIONS_SYNC_LOCK_KEY},
+                )
+                if not lock_acquired:
+                    log.info(
+                        "RabbitMQ device ACL sync skipped: another worker holds the lock"
                     )
-                    if not lock_acquired:
-                        log.info(
-                            "RabbitMQ device ACL sync skipped: another worker holds the lock"
-                        )
-                        return
+                    return
 
-                    result = await RmqAdmin.set_device_definitions(session)
+                result = await RmqAdmin.set_device_definitions(session)
 
             log.info("RabbitMQ device ACL sync completed: %s", result)
             return
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - bounded startup retry
             if attempt >= _RMQ_DEFINITIONS_SYNC_ATTEMPTS:
                 log.error(
                     "RabbitMQ device ACL sync failed after %d attempts; startup continues: %s",
@@ -239,39 +211,18 @@ async def _sync_rmq_device_definitions_on_startup() -> None:
 
 
 async def _initial_device_connections_sync_cold_boot() -> None:
-    """Non-blocking background initial sync for device connections at startup."""
-    log.info(
-        "Starting background initial device connections reconciliation (cold boot)..."
-    )
-    try:
-        await asyncio.sleep(1.0)
-        async for session in db_helper.session_getter():
-            await DeviceService.reconcile_device_connections(
-                session,
-                time_budget=settings.rmq.device_sync_time_budget_sec,
-                chunk_size=settings.rmq.device_sync_chunk_size,
-            )
-            break
-        log.info("Background initial device connections reconciliation completed.")
-    except Exception as exc:
-        log.warning(
-            "Initial device connections reconciliation encountered an error: %s",
-            exc,
-        )
+    await asyncio.sleep(1)
+    await _periodic_device_reconciliation_job()
 
 
 async def _periodic_device_reconciliation_job() -> None:
-    """Periodic background reconciliation of device connections."""
-    async for session in db_helper.session_getter():
-        try:
+    with _isolated("Device reconciliation"):
+        async with db_helper.session_factory() as session:
             await DeviceService.reconcile_device_connections(
                 session,
                 time_budget=settings.rmq.device_sync_time_budget_sec,
                 chunk_size=settings.rmq.device_sync_chunk_size,
             )
-        except Exception as e:
-            log.error("Periodic device reconciliation job failed: %s", e)
-        break
 
 
 async def _remote_input_cleanup_loop() -> None:
@@ -284,16 +235,12 @@ async def _remote_input_cleanup_loop() -> None:
     from core.remote_input.video_control import video_control
 
     while True:
-        try:
+        with _isolated("Remote input cleanup"):
             await asyncio.sleep(1.0)
             await lease_registry.cleanup_expired()
             await video_control.cleanup(remote_input_service, send_ctl_command)
             await camera_control.cleanup(remote_input_service, send_ctl_command)
             await pending_registry.expire()
-        except asyncio.CancelledError:
-            break
-        except Exception as exc:
-            log.warning("Remote input cleanup loop error: %s", exc)
 
 
 @asynccontextmanager
@@ -306,11 +253,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             settings.gunicorn.workers,
         )
 
-    try:
+    with _isolated("Redis initialization"):
         await redis_helper.init_pool()
-        log.info("Redis connection pool initialized.")
-    except Exception as exc:
-        log.warning("Failed to initialize Redis pool on startup: %s", exc)
 
     await _start_broker_with_retry()
     if settings.remote_input.video_v2_enabled:
@@ -319,112 +263,74 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         await video_control.store.reset_server_epoch()
     await declare_x_q()
     await _sync_rmq_device_definitions_on_startup()
-    topology_watchdog_task: asyncio.Task | None = None
-    if settings.faststream.topology_watchdog_enabled:
-        topology_watchdog_task = asyncio.create_task(_rmq_topology_watchdog())
-        log.info(
-            "RabbitMQ topology watchdog started: interval=%.1fs",
-            settings.faststream.topology_watchdog_interval,
-        )
-    cold_boot_task = asyncio.create_task(_initial_device_connections_sync_cold_boot())
-    remote_input_cleanup_task = asyncio.create_task(_remote_input_cleanup_loop())
-    rpc_webhook_task = asyncio.create_task(delivery_loop())
     from core import portal_changes
 
-    portal_change_task = asyncio.create_task(portal_changes.run())
-    inventory_delivery_task = asyncio.create_task(inventory_delivery_loop())
+    workers = [
+        _initial_device_connections_sync_cold_boot,
+        _remote_input_cleanup_loop,
+        delivery_loop,
+        portal_changes.run,
+        inventory_delivery_loop,
+    ]
+    if settings.faststream.topology_watchdog_enabled:
+        workers.append(_rmq_topology_watchdog)
+    tasks = [asyncio.create_task(worker()) for worker in workers]
     scheduler = AsyncIOScheduler()
     scheduler.configure(jobstores={"default": MemoryJobStore()})
-    try:
-        scheduler.add_job(
-            act_ttl,
-            args=[settings.ttl_job.tick_interval],
-            coalesce=True,
-            trigger=IntervalTrigger(minutes=settings.ttl_job.tick_interval),
-            id=settings.ttl_job.id_name,
-            replace_existing=True,
-        )
-        scheduler.add_job(
+    tick = settings.ttl_job.tick_interval
+    jobs = (
+        (settings.ttl_job.id_name, act_ttl, IntervalTrigger(minutes=tick), [tick]),
+        (
+            "device_reconciliation_job",
             _periodic_device_reconciliation_job,
-            coalesce=True,
-            trigger=IntervalTrigger(seconds=settings.rmq.device_poll_interval_sec),
-            id="device_reconciliation_job",
-            replace_existing=True,
-        )
-        # Billing: monthly calculation job — runs daily at 00:15,
-        # but only performs calculation on the 1st of each month.
-        from apscheduler.triggers.cron import CronTrigger
-
-        scheduler.add_job(
+            IntervalTrigger(seconds=settings.rmq.device_poll_interval_sec),
+            [],
+        ),
+        (
+            "billing_monthly_calc",
             _billing_monthly_job,
-            coalesce=True,
-            trigger=CronTrigger(day=1, hour=0, minute=15),
-            id="billing_monthly_calc",
-            replace_existing=True,
-        )
+            CronTrigger(day=1, hour=0, minute=15),
+            [],
+        ),
+    )
+    with _isolated("Scheduler startup"):
+        for name, callback, trigger, args in jobs:
+            scheduler.add_job(
+                callback,
+                args=args,
+                coalesce=True,
+                trigger=trigger,
+                id=name,
+                replace_existing=True,
+            )
         scheduler.start()
-    except Exception as e:
-        log.info(f"Исключение scheduler: {e!s}")
-
-    yield
-
-    portal_change_task.cancel()
-    await asyncio.gather(portal_change_task, return_exceptions=True)
-    inventory_delivery_task.cancel()
-    with suppress(asyncio.CancelledError, Exception):
-        await inventory_delivery_task
-
-    rpc_webhook_task.cancel()
-    with suppress(asyncio.CancelledError, Exception):
-        await rpc_webhook_task
-
-    if not cold_boot_task.done():
-        cold_boot_task.cancel()
-        with suppress(asyncio.CancelledError, Exception):
-            await cold_boot_task
-    if not remote_input_cleanup_task.done():
-        remote_input_cleanup_task.cancel()
-        with suppress(asyncio.CancelledError, Exception):
-            await remote_input_cleanup_task
-    if topology_watchdog_task is not None:
-        topology_watchdog_task.cancel()
-        with suppress(asyncio.CancelledError, Exception):
-            await topology_watchdog_task
 
     try:
-        await db_helper.dispose()
-    except Exception as exc:
-        log.warning("Ignoring error while disposing DB helper: %s", exc)
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
+        for result in await asyncio.gather(*tasks, return_exceptions=True):
+            if isinstance(result, Exception):
+                log.warning("Background worker exited: %s", type(result).__name__)
 
-    try:
-        await redis_helper.close_pool()
-    except Exception as exc:
-        log.warning("Ignoring error while closing Redis pool: %s", exc)
-
-    if scheduler.running:
-        with suppress(Exception):
-            scheduler.shutdown()
-
-    # FastStream RabbitBroker uses stop() for graceful shutdown, not close().
-    # Fallback to close() if broker is wrapped or mocked with close().
-    try:
-        if hasattr(fs_router.broker, "stop") and callable(fs_router.broker.stop):
-            await fs_router.broker.stop()
-        elif hasattr(fs_router.broker, "close") and callable(fs_router.broker.close):
-            await fs_router.broker.close()
-    except Exception as exc:
-        log.warning("Ignoring error while stopping broker: %s", exc)
+        if scheduler.running:
+            with _isolated("Scheduler shutdown"):
+                scheduler.shutdown()
+        broker = fs_router.broker
+        stop = getattr(broker, "stop", None) or getattr(broker, "close", None)
+        for close in (stop, redis_helper.close_pool, db_helper.dispose):
+            if callable(close):
+                with _isolated("Resource shutdown"):
+                    await cast(Callable[[], Awaitable[object]], close)()
 
 
 async def _billing_monthly_job() -> None:
     """APScheduler job: calculate billing for the previous month on the 1st."""
-    async for session in db_helper.session_getter():
-        try:
+    with _isolated("Monthly billing"):
+        async with db_helper.session_factory() as session:
             count = await BillingService.calculate_previous_month(session)
             log.info("Billing monthly job completed: %d orgs processed", count)
-        except Exception as e:
-            log.error("Billing monthly job failed: %s", e)
-        break
 
 
 def get_scalar_api_reference_html(
@@ -511,7 +417,8 @@ def create_app(create_custom_static_urls: bool = True) -> FastAPI:
     )
     add_pagination(app)
     app.include_router(api_router)
-    app.include_router(fs_router, include_in_schema=False)
+    # The application lifespan already owns broker startup, retries and shutdown.
+    fs_router.fastapi_config.set_application(app)
 
     # Billing API request counter middleware
     from core.middleware.billing_counter import BillingApiCounterMiddleware

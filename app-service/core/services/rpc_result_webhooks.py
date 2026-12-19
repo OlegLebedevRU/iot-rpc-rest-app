@@ -2,19 +2,18 @@
 
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core import settings
+from core import settings, worker_wake
 from core.integrations.webhooks import (
     Webhook,
     WebhookConfig,
     is_retryable_webhook_error,
 )
-from core.models import db_helper
 from core.models.device_tasks import DevTask, DevTaskResult, RpcResultWebhook
 from core.models.webhook import OrgWebhook
 
@@ -22,7 +21,7 @@ log = logging.getLogger(__name__)
 RETRY_DELAYS = (5, 15, 45, 120, 300)
 
 
-async def deliver_one(session: AsyncSession) -> bool:
+async def deliver_one(session: AsyncSession) -> bool | datetime:
     """Caller commits the attempt. Only the delivery row is locked during HTTP."""
     row = (
         await session.execute(
@@ -80,7 +79,7 @@ async def deliver_one(session: AsyncSession) -> bool:
                 config=WebhookConfig(timeout=timeout, max_retries=0),
             ) as client:
                 await client.send(result.result)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - isolate delivery failures
         delivery.last_error = (
             f"http_{exc.response.status_code}"
             if isinstance(exc, httpx.HTTPStatusError)
@@ -110,18 +109,15 @@ async def deliver_one(session: AsyncSession) -> bool:
             webhook.org_id,
             delivery.attempts,
         )
-    return True
+    return True if delivery.finished_at is not None else delivery.next_attempt_at
 
 
 async def delivery_loop() -> None:
-    while True:
-        try:
-            for _ in range(20):
-                async with db_helper.session_factory() as session:
-                    async with session.begin():
-                        if not await deliver_one(session):
-                            break
-        except Exception as exc:
-            # Never include exception text: HTTP errors can contain credentials in URLs.
-            log.error("RPC webhook worker failed: %s", type(exc).__name__)
-        await asyncio.sleep(1)
+    async with worker_wake.listen(worker_wake.RPC) as wait:
+        while True:
+            try:
+                delay = await worker_wake.drain(worker_wake.RPC, deliver_one)
+            except Exception as exc:  # noqa: BLE001 - isolate delivery failures
+                log.error("RPC webhook worker failed: %s", type(exc).__name__)
+                delay = 1
+            await wait(delay)

@@ -25,6 +25,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio.session import AsyncSession
 
 from core import settings
@@ -162,6 +163,8 @@ class TasksRepository:
             167,
         ):
             return None
+        if task.payload is None:
+            raise ValueError("Missing camera payload")
         operation = uuid.UUID(task.payload["dt"][0]["operation_id"])
         existing = (
             await session.execute(
@@ -218,13 +221,15 @@ class TasksRepository:
             owner = await session.scalar(binding.with_for_update(of=DeviceOrgBind))
             if owner is None:
                 raise HTTPException(403, "device not available for organization")
+        if task.camera_contract_revision is not None and task.payload is None:
+            raise ValueError("Missing camera payload")
         operation = None
         if task.camera_contract_revision is not None and task.method_code in (
             165,
             166,
             167,
         ):
-            operation = task.payload["dt"][0]["operation_id"]
+            operation = cast(dict, task.payload)["dt"][0]["operation_id"]
         db_uuid = uuid.UUID(operation) if operation else uuid.uuid4()
         if operation:
             # Serialize creation across workers and reconnects; the task row is the
@@ -293,7 +298,7 @@ class TasksRepository:
                 deadline, func.to_timestamp(task.payload["dt"][0]["pin_expires_at"])
             )
         if task.camera_contract_revision is not None:
-            envelope = task.payload["dt"][0].get("sealed_credentials")
+            envelope = cast(dict, task.payload)["dt"][0].get("sealed_credentials")
             if envelope is not None:
                 deadline = func.least(
                     deadline, func.to_timestamp(envelope["expires_at_ms"] / 1000.0)
@@ -315,7 +320,7 @@ class TasksRepository:
             created_at = result.scalar_one()
             log.info("Committed new task %s", db_uuid)
             return db_uuid, created_at
-        except Exception as e:
+        except (SQLAlchemyError, OSError, TimeoutError) as e:
             log.error("Failed to create task %s: %s", db_uuid, type(e).__name__)
             await session.rollback()
             return None
@@ -504,7 +509,7 @@ class TasksRepository:
         try:
             await session.commit()
             log.info("Deleted task %s", id)
-        except Exception as e:
+        except (SQLAlchemyError, OSError, TimeoutError) as e:
             log.error("Failed to delete task %s: %s", id, e)
             await session.rollback()
             return None
@@ -620,7 +625,7 @@ class TasksRepository:
             result = await session.execute(stmt)
             await session.commit()
             return bool(cast(CursorResult, result).rowcount)
-        except Exception as e:
+        except (SQLAlchemyError, OSError, TimeoutError) as e:
             log.error("Failed to update task-status %s: %s", task_id, e)
             await session.rollback()
             return False
@@ -765,11 +770,14 @@ class TasksRepository:
                 )
             )
         )
+        scheduled = False
         if send_webhook:
             # Resolve the registered recipient now, not after a device changes org.
             # No HTTP or broker operation participates in this transaction.
-            await session.execute(
-                insert(RpcResultWebhook).from_select(
+            receipt = await session.execute(
+                insert(RpcResultWebhook)
+                .returning(RpcResultWebhook.result_id)
+                .from_select(
                     ["result_id", "webhook_id"],
                     select(literal(result_id), OrgWebhook.id)
                     .select_from(DevTask)
@@ -787,11 +795,17 @@ class TasksRepository:
                     .limit(1),
                 )
             )
+            scheduled = receipt.scalar_one_or_none() is not None
         if getattr(owner, "method_code", 0) == 7011:
             await cls.scrub_renewal_payload(session, [task_id])
         await session.commit()
+        if scheduled:
+            from core import worker_wake
+
+            await worker_wake.notify(worker_wake.RPC)
         if getattr(owner, "method_code", 0) in {160, 161, 162, 163, 164, 165, 166, 169}:
             from core.portal_changes import changed
+
             changed(sn, "command")
         return StoredTaskResult(
             result_id, ext_id, status_code, parsed, True, send_webhook

@@ -1,17 +1,21 @@
-import logging
 import asyncio
-from typing import List, Tuple
+import logging
+from typing import cast
+
+import httpx
+from aiormq import ChannelClosed, ConnectionClosed
+from faststream.rabbit import ExchangeType, RabbitExchange, RabbitQueue
+from faststream.rabbit.schemas.queue import ClassicQueueArgs
 from tenacity import (
     retry,
+    retry_if_exception_type,
     stop_after_attempt,
     wait_exponential,
-    retry_if_exception_type,
 )
-from aio_pika import RobustExchange, RobustQueue
-from aiormq import ChannelClosed, ConnectionClosed
-from faststream.rabbit import RabbitExchange, ExchangeType, RabbitQueue
-from core import settings
+
+from core import settings, worker_wake
 from core.fs_broker import fs_router
+from core.integrations.rmq_admin_api import RmqAdminApi
 
 # Настройка логгера
 from core.logging_config import setup_module_logger
@@ -39,22 +43,23 @@ event_exchange = RabbitExchange(
 job_publisher = fs_router.publisher(exchange=direct_exchange)
 topic_publisher = fs_router.publisher(exchange=topic_exchange)
 
+
 # Очереди
-q_ack = RabbitQueue(
-    name=topology.ack_queue_name, durable=True, arguments=topology.def_queue_args
-)
-q_req = RabbitQueue(
-    name=topology.req_queue_name, durable=True, arguments=topology.def_queue_args
-)
+def _standard(name: str, *, durable: bool = True) -> RabbitQueue:
+    return RabbitQueue(
+        name, durable=durable, arguments=cast(ClassicQueueArgs, topology.def_queue_args)
+    )
+
+
+q_ack = _standard(topology.ack_queue_name)
+q_req = _standard(topology.req_queue_name)
 q_evt = RabbitQueue(name=topology.evt_queue_name, durable=True)
 q_result = RabbitQueue(name=topology.res_queue_name, durable=True)
-q_out = RabbitQueue(
-    name=topology.out_queue_name, durable=False, arguments=topology.def_queue_args
-)
+q_out = _standard(topology.out_queue_name, durable=False)
 q_ctl = RabbitQueue(
     name=topology.ctl_queue_name,
     durable=False,
-    arguments=topology.ctl_queue_args,
+    arguments=cast(ClassicQueueArgs, topology.ctl_queue_args),
 )
 q_fm = RabbitQueue(
     name=topology.fm_queue_name,
@@ -66,38 +71,32 @@ q_fm = RabbitQueue(
         "x-overflow": "reject-publish",
     },
 )
-q_app = RabbitQueue(
-    name=topology.app_queue_name, durable=True, arguments=topology.def_queue_args
-)
-q_svc = RabbitQueue(
-    name=topology.svc_queue_name, durable=True, arguments=topology.def_queue_args
-)
+q_app = _standard(topology.app_queue_name)
+q_svc = _standard(topology.svc_queue_name)
 q_jobs = RabbitQueue(
-    name=settings.ttl_job.queue_name, durable=False, arguments=topology.job_queue_args
-)
-rmq_api_client_action = RabbitQueue(
-    name=topology.api_clients_queue,
+    name=settings.ttl_job.queue_name,
     durable=False,
-    arguments=topology.def_queue_args,
+    arguments=cast(ClassicQueueArgs, topology.job_queue_args),
 )
+rmq_api_client_action = _standard(topology.api_clients_queue, durable=False)
 webhook_action = RabbitQueue(
     name=settings.webhook.webhooks_queue,
     durable=False,
-    arguments=settings.webhook.def_queue_args,
+    arguments=cast(ClassicQueueArgs, settings.webhook.def_queue_args),
 )
 billing_action = RabbitQueue(
     name=settings.billing.billing_queue,
     durable=True,
-    arguments=settings.billing.def_queue_args,
+    arguments=cast(ClassicQueueArgs, settings.billing.def_queue_args),
 )
 q_device_conn_events = RabbitQueue(
     name=topology.conn_events_queue_name,
     durable=True,
-    arguments=topology.conn_event_queue_args,
+    arguments=cast(ClassicQueueArgs, topology.conn_event_queue_args),
 )
 
 # Список биндингов: (queue, routing_key, exchange)
-BINDINGS: List[Tuple[RabbitQueue, str, RabbitExchange]] = [
+BINDINGS: list[tuple[RabbitQueue, str, RabbitExchange]] = [
     (q_fm, f"dev.*.{topology.suffix_fm_result}", topic_exchange),
     (q_req, topology.routing_key_dev_request, topic_exchange),
     (q_ack, topology.routing_key_dev_ack, topic_exchange),
@@ -121,68 +120,50 @@ BINDINGS: List[Tuple[RabbitQueue, str, RabbitExchange]] = [
     wait=wait_exponential(multiplier=1, max=10),
     retry=retry_if_exception_type((ConnectionClosed, ChannelClosed)),
     reraise=True,
-    before_sleep=lambda retry_state: log.warning(
-        f"🔁 Попытка {retry_state.attempt_number} не удалась при объявлении топологии RMQ. Повтор через {retry_state.next_action.sleep} сек."
+    before_sleep=lambda state: log.warning(
+        "AMQP topology attempt %d failed", state.attempt_number
     ),
 )
-async def declare_x_q():
-    """
-    Объявление обменников, очередей и их привязка с поддержкой retry и таймаутов.
-    """
-    log.info("🔄 Начинаем объявление RMQ топологии...")
-
+async def declare_x_q() -> None:
     broker = fs_router.broker
+    exchanges = {}
+    queues = {}
+    for queue, key, exchange in BINDINGS:
+        async with asyncio.timeout(10):
+            if exchange.name not in exchanges:
+                exchanges[exchange.name] = await broker.declare_exchange(exchange)
+            if queue.name not in queues:
+                queues[queue.name] = await broker.declare_queue(queue)
+            await queues[queue.name].bind(
+                exchange=exchanges[exchange.name], routing_key=key
+            )
+    await broker.declare_queue(worker_wake.wake_queue(worker_wake.RPC))
 
-    try:
-        # Удаляем прямую проверку _channel и _connection — это protected members
 
-        # Декларация exchange
-        topic_ex: RobustExchange = await asyncio.wait_for(
-            broker.declare_exchange(topic_exchange), timeout=10.0
+def missing_consumers(channels: list[dict], consumers: list[dict]) -> set[str]:
+    active = {item["queue"]["name"] for item in consumers}
+    required = {q.name for q, _, _ in BINDINGS} | {
+        worker_wake.RPC,
+        worker_wake.INVENTORY,
+        worker_wake.CAMERA,
+    }
+    users = {c["user"] for c in channels if c["vhost"] == "/"}
+    missing = (required - active) | ({"portal_watch_v1", "portal_files_v1"} - users)
+    if not any(name.startswith("portal.watch.") for name in active):
+        missing.add("portal.watch.*")
+    return missing
+
+
+async def check_consumers() -> None:
+    async with httpx.AsyncClient(
+        base_url=RmqAdminApi._admin_url(), timeout=5
+    ) as client:
+        channels, consumers = await asyncio.gather(
+            client.get("api/channels?columns=user,vhost"),
+            client.get("api/consumers/%2F?columns=queue"),
         )
-        direct_ex: RobustExchange = await asyncio.wait_for(
-            broker.declare_exchange(direct_exchange), timeout=10.0
-        )
-        event_ex: RobustExchange = await asyncio.wait_for(
-            broker.declare_exchange(event_exchange), timeout=10.0
-        )
-
-        exchange_map = {
-            topology.x_name: topic_ex,
-            topology.x_name_direct: direct_ex,
-            topology.event_exchange_name: event_ex,
-        }
-
-        for rabbit_queue, routing_key, exchange in BINDINGS:
-            try:
-                robust_queue: RobustQueue = await asyncio.wait_for(
-                    broker.declare_queue(rabbit_queue), timeout=10.0
-                )
-                real_exchange = exchange_map[exchange.name]
-                await robust_queue.bind(
-                    exchange=real_exchange,
-                    routing_key=routing_key,
-                )
-                log.debug(
-                    f"✅ Привязана очередь '{rabbit_queue.name}' к '{exchange.name}' с ключом '{routing_key}'"
-                )
-            except Exception as e:
-                log.error(
-                    f"❌ Не удалось объявить или привязать очередь '{rabbit_queue.name}': {e}"
-                )
-                raise  # Пробрасываем для активации retry
-
-        # Обновляем публикаторы
-        topic_publisher.exchange = topic_exchange
-        job_publisher.exchange = direct_exchange
-
-        log.info("✅ RMQ топология успешно объявлена и привязана.")
-    except (ConnectionClosed, ChannelClosed) as e:
-        log.error(f"🔗 Соединение с RabbitMQ разорвано: {e}")
-        raise
-    except asyncio.TimeoutError:
-        log.error("⏰ Таймаут при взаимодействии с RabbitMQ")
-        raise
-    except Exception as e:
-        log.error(f"💥 Непредвиденная ошибка при объявлении топологии: {e}")
-        raise
+    missing = missing_consumers(
+        channels.raise_for_status().json(), consumers.raise_for_status().json()
+    )
+    if missing:
+        log.error("RabbitMQ missing channels or consumers: %s", sorted(missing))
