@@ -2,11 +2,10 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from httpx import ASGITransport, AsyncClient
 import pytest
-
 from core.models.archive import FinArchiveBatch
 from core.models.db_helper import db_helper
+from httpx import ASGITransport, AsyncClient
 from main import main_app
 
 
@@ -127,11 +126,11 @@ async def test_internal_v1_archive_endpoints():
         assert mf["archive_manifest_version"] == "1.0.0"
         assert mf["state"] == "purged"
 
-        # 4. POST /api/internal/v1/archive/run with hot retention month (e.g. 2026-08) -> 400
+        # 4. POST /api/internal/v1/archive/run with the current month inside hot retention -> 400
         resp_bad = await client.post(
             "/api/internal/v1/archive/run",
             json={
-                "source_month": "2026-08",
+                "source_month": datetime.now(UTC).strftime("%Y-%m"),
                 "consumers_passed_cursor": 500,
                 "dry_run": False,
                 "purge": False,
