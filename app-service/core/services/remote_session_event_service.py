@@ -203,7 +203,7 @@ class RemoteSessionEventService:
                             and res[1] is not None
                         ):
                             resolved_tenant_id = res[1]
-            except Exception as e:  # noqa: BLE001 - Existing best-effort reporting boundary.
+            except Exception as e:  # noqa: BLE001 - optional lookup
                 log.debug("Device/tenant resolution fallback for sn=%s: %s", sn, e)
 
         return resolved_tenant_id, resolved_device_id
@@ -316,10 +316,11 @@ class RemoteSessionEventService:
         )
 
         session.add(event_record)
+        await session.flush()
         if (sync_session := getattr(session, "sync_session", None)) is not None and sn:
             from core.portal_changes import mark_feed
-            mark_feed(sync_session, sn)
-        await session.flush()
+
+            mark_feed(sync_session, event_record)
         log.debug(
             "Recorded remote session event cursor=%s event_id=%s type=%s sn=%s",
             event_record.cursor,
@@ -763,7 +764,7 @@ class RemoteSessionEventService:
         )
         try:
             return await session.scalar(stmt)
-        except Exception as e:  # noqa: BLE001 - Existing best-effort reporting boundary.
+        except Exception as e:  # noqa: BLE001 - optional lookup
             log.debug("Error querying active session for sn=%s: %s", sn, e)
             return None
 
@@ -851,9 +852,11 @@ class RemoteSessionEventService:
                 session,
                 s,
                 now,
-                self.stale_timeout_sec
-                if stale_timeout_sec is None
-                else stale_timeout_sec,
+                (
+                    self.stale_timeout_sec
+                    if stale_timeout_sec is None
+                    else stale_timeout_sec
+                ),
             ):
                 log.warning("Cleaning up stale session %s on sn=%s", s.session_id, s.sn)
                 await self.mark_session_failed(

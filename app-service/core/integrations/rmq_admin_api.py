@@ -1,12 +1,14 @@
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable
 from typing import Any
 from urllib.parse import quote, urljoin
 
-from core.logging_config import setup_module_logger
 import httpx
+
 from core import settings
+from core.logging_config import setup_module_logger
 from core.schemas.rmq_admin import DeviceConnectionDetails
 
 # Отключаем подробное логирование HTTP-запросов от httpx
@@ -98,6 +100,9 @@ async def fetch_one(session, suffix, param):
     return resp.json()
 
 
+_API_ERRORS = (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, RuntimeError)
+
+
 class RmqAdminApi:
     user_conn = "api/connections/username/"
     conn = "api/connections/"
@@ -126,10 +131,12 @@ class RmqAdminApi:
 
     @classmethod
     def _permission_payload(cls) -> dict:
+        # Default-exchange routing targets a queue by name, bypassing topic ACLs.
+        device = r"^(?!(?:app1|portal)\.).*$"
         return {
-            "configure": ".*",
-            "write": ".*",
-            "read": ".*",
+            "configure": device,
+            "read": device,
+            "write": r"^(?!(?:app1|portal)\.|amq\.default$).*$",
         }
 
     @classmethod
@@ -142,13 +149,7 @@ class RmqAdminApi:
 
     @staticmethod
     def _same_permissions(existing: dict | None, expected: dict) -> bool:
-        if not isinstance(existing, dict):
-            return False
-        return (
-            existing.get("configure") == expected["configure"]
-            and existing.get("write") == expected["write"]
-            and existing.get("read") == expected["read"]
-        )
+        return isinstance(existing, dict) and expected.items() <= existing.items()
 
     @classmethod
     def _same_topic_permissions(
@@ -159,13 +160,7 @@ class RmqAdminApi:
                 (item for item in existing if item.get("exchange") == cls._exchange),
                 None,
             )
-        if not isinstance(existing, dict):
-            return False
-        return (
-            existing.get("exchange") == expected["exchange"]
-            and existing.get("write") == expected["write"]
-            and existing.get("read") == expected["read"]
-        )
+        return cls._same_permissions(existing, expected)
 
     @staticmethod
     async def _get_json_or_none(client: httpx.AsyncClient, path: str):
@@ -218,7 +213,7 @@ class RmqAdminApi:
                                 return data
                         if isinstance(target_conn, dict):
                             return target_conn
-        except Exception as exc:
+        except _API_ERRORS as exc:
             log.warning(
                 "Failed to fetch single connection details from RMQ API (conn_name=%s, sn=%s): %s",
                 conn_name,
@@ -286,7 +281,11 @@ class RmqAdminApi:
                         return detail
 
                     hydrated = await asyncio.gather(*(hydrate(item) for item in data))
-                    return None if any(item is None for item in hydrated) else hydrated
+                    return (
+                        None
+                        if None in hydrated
+                        else [item for item in hydrated if item is not None]
+                    )
         except httpx.HTTPError, ValueError, TimeoutError:
             return None
 
@@ -328,7 +327,7 @@ class RmqAdminApi:
                                 "pagination": "true",
                             },
                         )
-                    except Exception as e:
+                    except _API_ERRORS as e:
                         log.warning("HTTP error querying api/connections: %s", e)
                         break
 
@@ -340,7 +339,7 @@ class RmqAdminApi:
                                     data = fallback_resp.json()
                                     if isinstance(data, list):
                                         return data
-                            except Exception as e:
+                            except _API_ERRORS as e:
                                 log.warning("HTTP fallback query error: %s", e)
                         log.warning(
                             "Failed to fetch RMQ connections: status=%d",
@@ -364,7 +363,7 @@ class RmqAdminApi:
 
                     await asyncio.sleep(0.01)
 
-        except Exception as exc:
+        except _API_ERRORS as exc:
             log.warning("Exception while fetching RMQ connections: %s", exc)
 
         return all_connections
@@ -376,7 +375,7 @@ class RmqAdminApi:
                 tasks = [fetch_one(session, cls.user_conn, sn) for sn in sn_arr]
                 connections = await asyncio.gather(*tasks, return_exceptions=True)
 
-                detail_requests: list[tuple[str, str, asyncio.Future]] = []
+                detail_requests: list[tuple[str, str, Awaitable[Any]]] = []
                 for sn, conn_data in zip(sn_arr, connections, strict=False):
                     if isinstance(conn_data, Exception):
                         log.info(
@@ -442,7 +441,7 @@ class RmqAdminApi:
 
                 try:
                     devices.append(DeviceConnectionDetails.model_validate(conn_data))
-                except Exception as e:
+                except _API_ERRORS as e:
                     log.info(
                         "Skip invalid RabbitMQ connection payload for '%s': %s; payload=%s",
                         sn,
@@ -450,7 +449,7 @@ class RmqAdminApi:
                         conn_data,
                     )
             return devices
-        except Exception as e:
+        except _API_ERRORS as e:
             log.info("Error Get connectionsFrom rabbit API =%s", e)
             return []
 
@@ -466,22 +465,12 @@ class RmqAdminApi:
             for u in n_obj:
                 names.append(u["name"])
             return names
-        except Exception as e:
+        except _API_ERRORS as e:
             log.info("admin - get_u error =%s", e)
             return [""]
 
     @classmethod
     async def set_device_definitions(cls, lu1, dry_run: bool = False):
-        if not lu1:
-            return {
-                "created": 0,
-                "updated": 0,
-                "skipped": 0,
-                "would_create": 0,
-                "would_update": 0,
-                "errors": [],
-            }
-
         result = {
             "created": 0,
             "updated": 0,
@@ -492,12 +481,19 @@ class RmqAdminApi:
         }
         vhost_quoted = cls._quote_path(cls._vhost)
 
+        if not lu1:
+            return result
+        rules = (
+            ("permissions", cls._permission_payload(), cls._same_permissions),
+            (
+                "topic-permissions",
+                cls._topic_permission_payload(),
+                cls._same_topic_permissions,
+            ),
+        )
         async with httpx.AsyncClient(base_url=cls._admin_url(), timeout=10.0) as client:
             for device_name in lu1:
                 user_quoted = cls._quote_path(device_name)
-                perm_payload = cls._permission_payload()
-                topic_payload = cls._topic_permission_payload()
-
                 try:
                     # Пользователя создаем только если его еще нет: это безопаснее, чем bulk replace definitions.
                     user = await cls._get_json_or_none(
@@ -516,36 +512,18 @@ class RmqAdminApi:
                     else:
                         result["skipped"] += 1
 
-                    existing_perm = await cls._get_json_or_none(
-                        client, f"api/permissions/{vhost_quoted}/{user_quoted}"
-                    )
-                    if not cls._same_permissions(existing_perm, perm_payload):
+                    for endpoint, expected, matches in rules:
+                        path = f"api/{endpoint}/{vhost_quoted}/{user_quoted}"
+                        existing = await cls._get_json_or_none(client, path)
+                        if matches(existing, expected):
+                            continue
                         if dry_run:
                             result["would_update"] += 1
                         else:
-                            upsert_perm = await client.put(
-                                f"api/permissions/{vhost_quoted}/{user_quoted}",
-                                json=perm_payload,
-                            )
-                            upsert_perm.raise_for_status()
+                            response = await client.put(path, json=expected)
+                            response.raise_for_status()
                             result["updated"] += 1
-
-                    existing_topic_perm = await cls._get_json_or_none(
-                        client, f"api/topic-permissions/{vhost_quoted}/{user_quoted}"
-                    )
-                    if not cls._same_topic_permissions(
-                        existing_topic_perm, topic_payload
-                    ):
-                        if dry_run:
-                            result["would_update"] += 1
-                        else:
-                            upsert_topic_perm = await client.put(
-                                f"api/topic-permissions/{vhost_quoted}/{user_quoted}",
-                                json=topic_payload,
-                            )
-                            upsert_topic_perm.raise_for_status()
-                            result["updated"] += 1
-                except Exception as e:
+                except _API_ERRORS as e:
                     result["errors"].append({"device": device_name, "error": str(e)})
                     log.info(
                         "RMQ incremental definitions error for '%s': %s", device_name, e
@@ -575,7 +553,7 @@ class RmqAdminApi:
                     return True
                 resp.raise_for_status()
                 return True
-        except Exception as e:
+        except _API_ERRORS as e:
             log.warning("Failed to terminate RMQ connection %s: %s", conn_name, e)
             return False
 
@@ -606,7 +584,7 @@ class RmqAdminApi:
             log.info(
                 "Terminated %d connections for user %s", terminated_count, username
             )
-        except Exception as e:
+        except _API_ERRORS as e:
             log.warning("Failed to terminate user connections for %s: %s", username, e)
         return terminated_count
 
@@ -660,7 +638,7 @@ class RmqAdminApi:
                             )
                             upsert_topic_perm.raise_for_status()
                         result["updated"] += 1
-        except Exception as e:
+        except _API_ERRORS as e:
             result["errors"].append({"service_user": etran_user, "error": str(e)})
             log.warning(
                 "RMQ service definitions reconcile error for '%s': %s", etran_user, e
@@ -686,7 +664,7 @@ class RmqAdminApi:
                     resp.raise_for_status()
             log.info("Successfully blocked device user %s in RabbitMQ", username)
             return True
-        except Exception as e:
+        except _API_ERRORS as e:
             log.warning("Failed to block device user %s in RabbitMQ: %s", username, e)
             return False
 
@@ -695,39 +673,9 @@ class RmqAdminApi:
         """Разблокирует устройство в RabbitMQ: восстанавливает стандартные права доступа."""
         if not username:
             return False
-        vhost_quoted = cls._quote_path(cls._vhost)
-        user_quoted = cls._quote_path(username)
-        perm_payload = cls._permission_payload()
-        topic_payload = cls._topic_permission_payload()
         try:
-            async with httpx.AsyncClient(
-                base_url=cls._admin_url(), timeout=5.0
-            ) as client:
-                # 1. Ensure user exists
-                user = await cls._get_json_or_none(client, f"api/users/{user_quoted}")
-                if user is None:
-                    create_resp = await client.put(
-                        f"api/users/{user_quoted}",
-                        json=cls._user_payload(username),
-                    )
-                    create_resp.raise_for_status()
-
-                # 2. Restore vhost permissions
-                perm_resp = await client.put(
-                    f"api/permissions/{vhost_quoted}/{user_quoted}",
-                    json=perm_payload,
-                )
-                perm_resp.raise_for_status()
-
-                # 3. Restore topic permissions
-                topic_resp = await client.put(
-                    f"api/topic-permissions/{vhost_quoted}/{user_quoted}",
-                    json=topic_payload,
-                )
-                topic_resp.raise_for_status()
-
-            log.info("Successfully unblocked device user %s in RabbitMQ", username)
-            return True
-        except Exception as e:
-            log.warning("Failed to unblock device user %s in RabbitMQ: %s", username, e)
+            result = await cls.set_device_definitions([username])
+            return not result["errors"]
+        except _API_ERRORS as exc:
+            log.warning("Device ACL restore failed: %s", type(exc).__name__)
             return False

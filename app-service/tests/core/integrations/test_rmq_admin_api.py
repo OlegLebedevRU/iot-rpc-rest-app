@@ -1,8 +1,10 @@
-import pytest
-import httpx
+import re
 
+import httpx
+import pytest
 from core.integrations import rmq_admin_api
 from core.integrations.rmq_admin_api import RmqAdminApi
+from core.schemas.rmq_admin import ClientId
 
 
 class DummyResponse:
@@ -123,7 +125,8 @@ async def test_get_connection_uses_username_connections_payload(monkeypatch):
 
     assert len(devices) == 2
     assert [device.user for device in devices] == ["SN_001", "SN_001"]
-    assert [device.client_properties.client_id for device in devices] == [
+    props = [device.client_properties for device in devices]
+    assert [prop.client_id for prop in props if isinstance(prop, ClientId)] == [
         "12345678901234567890123",
         "ABCDEFGHIJKLMNO12345678",
     ]
@@ -185,6 +188,7 @@ async def test_get_connection_keeps_other_devices_when_one_request_fails(monkeyp
 
     assert len(devices) == 1
     assert devices[0].user == "SN_OK"
+    assert isinstance(devices[0].client_properties, ClientId)
     assert devices[0].client_properties.client_id == "ZYXWVUTSRQPONMLKJIHGFED"
 
 
@@ -230,7 +234,7 @@ async def test_set_device_definitions_repairs_acl_for_existing_user(monkeypatch)
     assert put_calls == [
         (
             "api/permissions/%2F/SN_EXIST",
-            {"configure": ".*", "write": ".*", "read": ".*"},
+            RmqAdminApi._permission_payload(),
         ),
         (
             "api/topic-permissions/%2F/SN_EXIST",
@@ -368,3 +372,22 @@ def test_portal_service_roles_are_exact_identities():
     for name in ("portal_watch_v1", "portal_files_v1"):
         assert is_ignored_or_service_identity(name)
         assert not is_ignored_or_service_identity(name + "_device")
+
+
+def test_device_resource_acl_excludes_service_namespaces():
+    acl = RmqAdminApi._permission_payload()
+    assert set(acl) == {"configure", "read", "write"}
+    for pattern in acl.values():
+        assert all(
+            re.search(pattern, q) for q in ["mqtt-subscription-unitqos1", "amq.topic"]
+        )
+        assert not any(
+            re.search(pattern, q)
+            for q in [
+                "app1.session.events.v1",
+                "app1.internal.rpc.wake",
+                "portal.changes.v1",
+                "portal.watch.test",
+            ]
+        )
+    assert not re.search(acl["write"], "amq.default")

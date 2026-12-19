@@ -8,13 +8,15 @@ import time
 from collections import OrderedDict
 from uuid import UUID
 
-from faststream.rabbit import ExchangeType, RabbitExchange
-from sqlalchemy import select
+from faststream.rabbit import ExchangeType, QueueType, RabbitExchange, RabbitQueue
+from sqlalchemy import event, select
+from sqlalchemy.orm import Session
 
 from core.config import settings
 from core.fs_broker import fs_router
 from core.models.db_helper import db_helper
 from core.models.devices import Device, DeviceOrgBind
+from core.models.remote_sessions import RemoteSessionEvent
 
 log = logging.getLogger(__name__)
 exchange = RabbitExchange("portal.changes.v1", type=ExchangeType.FANOUT, durable=True)
@@ -160,23 +162,70 @@ async def run() -> None:
             )
 
 
-def mark_feed(session, sn):
-    from sqlalchemy import event
+SESSION_STREAM = RabbitQueue(
+    "app1.session.events.v1",
+    QueueType.STREAM,
+    durable=True,
+    arguments={
+        "x-max-age": "3D",
+        "x-max-length-bytes": 128 * 1024**2,
+        "x-stream-max-segment-size-bytes": 8 * 1024**2,
+    },
+)
+_stream: asyncio.Queue[bytes] = asyncio.Queue(1024)
 
-    key = "portal_feed_changes"
-    if key not in session.info:
-        session.info[key] = set()
-    if not session.info.get("portal_feed_callbacks"):
-        session.info["portal_feed_callbacks"] = True
 
-        def after_commit(sess):
-            if not sess.in_nested_transaction():
-                for terminal in sess.info.pop(key, ()):
-                    changed(terminal, "feed")
+def mark_feed(session: Session, row: RemoteSessionEvent) -> None:
+    transaction = session.get_nested_transaction() or session.get_transaction()
+    body = json.dumps(
+        {
+            "v": 1,
+            "event_id": row.event_id,
+            "cursor": row.cursor,
+            "event_type": row.event_type,
+            "occurred_at": row.occurred_at.isoformat(),
+        }
+    ).encode()
+    session.info.setdefault((_stream, transaction), []).append((row.sn, body))
 
-        def after_rollback(sess):
-            sess.info.pop(key, None)
 
-        event.listen(session, "after_commit", after_commit)
-        event.listen(session, "after_rollback", after_rollback)
-    session.info[key].add(sn)
+@event.listens_for(Session, "after_transaction_end")
+def _discard(session, transaction):
+    session.info.pop((_stream, transaction), None)
+
+
+@event.listens_for(Session, "after_commit")
+def _committed(session):
+    transaction = session.get_nested_transaction() or session.get_transaction()
+    batch = session.info.pop((_stream, transaction), ())
+    if not batch:
+        return
+    if transaction.nested:
+        session.info.setdefault((_stream, transaction.parent), []).extend(batch)
+        return
+    for sn, body in batch:
+        changed(sn, "feed")
+        try:
+            _stream.put_nowait(body)
+        except asyncio.QueueFull:
+            log.warning("Session stream buffer full; reconcile from database")
+
+
+async def publish_stream() -> None:
+    """Shadow projection only. The session journal remains authoritative."""
+    while True:
+        body = await _stream.get()
+        while True:
+            try:
+                async with asyncio.timeout(5):
+                    await fs_router.broker.publish(
+                        body,
+                        routing_key=SESSION_STREAM.name,
+                        persist=True,
+                        mandatory=True,
+                    )
+                break
+            except Exception:
+                log.exception("Session stream unavailable, retrying")
+                await asyncio.sleep(5)
+        _stream.task_done()

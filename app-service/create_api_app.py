@@ -4,6 +4,7 @@ import logging
 import random
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager
+from itertools import count
 from typing import cast
 
 from aio_pika.exceptions import CONNECTION_EXCEPTIONS
@@ -98,57 +99,29 @@ def _ensure_rabbit_subscribers_registered() -> None:
 
 
 async def _start_broker_with_retry() -> None:
-    """Start the FastStream broker with exponential backoff + jitter.
-
-    Retry policy is read from ``settings.faststream``.  Each attempt is wrapped
-    in ``asyncio.wait_for`` so a single hung TCP connect does not block forever.
-
-    aio-pika's robust connection (used internally by FastStream) will handle
-    *runtime* reconnects after a successful startup.  This function only covers
-    the "broker not yet reachable at boot" scenario.
-    """
+    """Retry initial startup. Runtime recovery belongs to aio-pika."""
     cfg = settings.faststream
-    masked_url = mask_amqp_url(str(cfg.url))
-    max_retries = cfg.connect_max_retries  # -1 → infinite
-    attempt = 0
+    endpoint = mask_amqp_url(str(cfg.url))
     delay = cfg.connect_initial_delay
-
-    while True:
+    timeout = cfg.connect_timeout if cfg.connect_timeout > 0 else None
+    for attempt in count(1):
         try:
-            if cfg.connect_timeout > 0:
-                await asyncio.wait_for(
-                    fs_router.broker.start(), timeout=cfg.connect_timeout
-                )
-            else:
+            async with asyncio.timeout(timeout):
                 await fs_router.broker.start()
-            log.info(
-                "Broker connected successfully on attempt %d: %s",
-                attempt + 1,
-                masked_url,
-            )
+            log.info("Broker connected on attempt %d: %s", attempt, endpoint)
             return
         except CONNECTION_EXCEPTIONS as exc:
-            attempt += 1
-            exhausted = (max_retries >= 0) and (attempt >= max_retries)
-            if exhausted:
-                log.error(
-                    "Broker connection failed after %d attempt(s): %s — giving up. URL: %s",
-                    attempt,
-                    exc,
-                    masked_url,
-                )
+            if 0 <= cfg.connect_max_retries <= attempt:
+                log.error("Broker unavailable after %d attempts: %s", attempt, endpoint)
                 raise
-            # Add jitter to avoid thundering-herd on mass restarts.
-            jitter = random.uniform(0, cfg.connect_jitter * delay)
-            actual_delay = delay + jitter
+            pause = delay + random.uniform(0, cfg.connect_jitter * delay)
             log.warning(
-                "Broker connection attempt %d failed (%s). Retrying in %.1fs… URL: %s",
+                "Broker attempt %d failed (%s), retrying in %.1fs",
                 attempt,
-                exc,
-                actual_delay,
-                masked_url,
+                type(exc).__name__,
+                pause,
             )
-            await asyncio.sleep(actual_delay)
+            await asyncio.sleep(pause)
             delay = min(delay * cfg.connect_backoff_factor, cfg.connect_max_delay)
 
 
@@ -270,6 +243,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         _remote_input_cleanup_loop,
         delivery_loop,
         portal_changes.run,
+        portal_changes.publish_stream,
         inventory_delivery_loop,
     ]
     if settings.faststream.topology_watchdog_enabled:

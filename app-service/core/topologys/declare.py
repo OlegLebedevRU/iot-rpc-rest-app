@@ -19,6 +19,7 @@ from core.integrations.rmq_admin_api import RmqAdminApi
 
 # Настройка логгера
 from core.logging_config import setup_module_logger
+from core.portal_changes import SESSION_STREAM
 
 log = setup_module_logger(__name__, "topology_declare.log")
 logging.getLogger("aio_pika").setLevel(logging.WARNING)
@@ -45,22 +46,16 @@ topic_publisher = fs_router.publisher(exchange=topic_exchange)
 
 
 # Очереди
-def _standard(name: str, *, durable: bool = True) -> RabbitQueue:
-    return RabbitQueue(
-        name, durable=durable, arguments=cast(ClassicQueueArgs, topology.def_queue_args)
-    )
+def _classic(name: str, args: dict, *, durable: bool = True) -> RabbitQueue:
+    return RabbitQueue(name, durable=durable, arguments=cast(ClassicQueueArgs, args))
 
 
-q_ack = _standard(topology.ack_queue_name)
-q_req = _standard(topology.req_queue_name)
-q_evt = RabbitQueue(name=topology.evt_queue_name, durable=True)
-q_result = RabbitQueue(name=topology.res_queue_name, durable=True)
-q_out = _standard(topology.out_queue_name, durable=False)
-q_ctl = RabbitQueue(
-    name=topology.ctl_queue_name,
-    durable=False,
-    arguments=cast(ClassicQueueArgs, topology.ctl_queue_args),
-)
+q_ack = _classic(topology.ack_queue_name, topology.def_queue_args)
+q_req = _classic(topology.req_queue_name, topology.def_queue_args)
+q_evt = RabbitQueue(topology.evt_queue_name, durable=True)
+q_result = RabbitQueue(topology.res_queue_name, durable=True)
+q_out = _classic(topology.out_queue_name, topology.def_queue_args, durable=False)
+q_ctl = _classic(topology.ctl_queue_name, topology.ctl_queue_args, durable=False)
 q_fm = RabbitQueue(
     name=topology.fm_queue_name,
     durable=False,
@@ -71,28 +66,20 @@ q_fm = RabbitQueue(
         "x-overflow": "reject-publish",
     },
 )
-q_app = _standard(topology.app_queue_name)
-q_svc = _standard(topology.svc_queue_name)
-q_jobs = RabbitQueue(
-    name=settings.ttl_job.queue_name,
-    durable=False,
-    arguments=cast(ClassicQueueArgs, topology.job_queue_args),
+q_app = _classic(topology.app_queue_name, topology.def_queue_args)
+q_svc = _classic(topology.svc_queue_name, topology.def_queue_args)
+q_jobs = _classic(settings.ttl_job.queue_name, topology.job_queue_args, durable=False)
+rmq_api_client_action = _classic(
+    topology.api_clients_queue, topology.def_queue_args, durable=False
 )
-rmq_api_client_action = _standard(topology.api_clients_queue, durable=False)
-webhook_action = RabbitQueue(
-    name=settings.webhook.webhooks_queue,
-    durable=False,
-    arguments=cast(ClassicQueueArgs, settings.webhook.def_queue_args),
+webhook_action = _classic(
+    settings.webhook.webhooks_queue, settings.webhook.def_queue_args, durable=False
 )
-billing_action = RabbitQueue(
-    name=settings.billing.billing_queue,
-    durable=True,
-    arguments=cast(ClassicQueueArgs, settings.billing.def_queue_args),
+billing_action = _classic(
+    settings.billing.billing_queue, settings.billing.def_queue_args
 )
-q_device_conn_events = RabbitQueue(
-    name=topology.conn_events_queue_name,
-    durable=True,
-    arguments=cast(ClassicQueueArgs, topology.conn_event_queue_args),
+q_device_conn_events = _classic(
+    topology.conn_events_queue_name, topology.conn_event_queue_args
 )
 
 # Список биндингов: (queue, routing_key, exchange)
@@ -137,7 +124,9 @@ async def declare_x_q() -> None:
             await queues[queue.name].bind(
                 exchange=exchanges[exchange.name], routing_key=key
             )
-    await broker.declare_queue(worker_wake.wake_queue(worker_wake.RPC))
+    for internal in (worker_wake.wake_queue(worker_wake.RPC), SESSION_STREAM):
+        async with asyncio.timeout(10):
+            await broker.declare_queue(internal)
 
 
 def missing_consumers(channels: list[dict], consumers: list[dict]) -> set[str]:

@@ -24,7 +24,7 @@ The application reconciles RabbitMQ MQTT device access at startup:
 3. Blocked device users are deleted from RabbitMQ. RabbitMQ closes their open connections.
 4. For every active device it idempotently upserts:
    - RabbitMQ user;
-   - vhost permissions;
+   - vhost permissions exclude app1.* and portal.* resources for devices. Writing via amq.default is also denied to prevent direct routing to internal queues. Changing the resource ACL disconnects existing clients on RabbitMQ 4.4.2.
    - topic permissions for `amq.topic`.
 5. A PostgreSQL advisory lock prevents concurrent sync storms when multiple gunicorn workers start.
 
