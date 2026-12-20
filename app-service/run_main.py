@@ -25,7 +25,9 @@ def claim(fd: int) -> str:
 
 def main():
     if settings.gunicorn.workers != 1:
-        raise ValueError("WEB_CONCURRENCY must be 1 for process-local command replies")
+        raise ValueError(
+            "WEB_CONCURRENCY must be 1 for console and WebSocket ownership"
+        )
     options = get_app_options(
         host=settings.gunicorn.host,
         port=settings.gunicorn.port,

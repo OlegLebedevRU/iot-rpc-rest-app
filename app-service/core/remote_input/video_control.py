@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 # A cached ready from a previous server process cannot authorize a publisher.
 SERVER_EPOCH = str(uuid4())
 _video = Signals()
+VIDEO_CHANNEL = "app1.video.changed"
 LIVE = ("starting", "running", "stopping")
 DESKTOP_COLD_START_MS = 35000
 IDENTITY = (
@@ -73,6 +74,13 @@ class VideoStore:
     @property
     def client(self):
         return redis_helper.get_client()
+
+    forward = False
+
+    async def listen(self) -> asyncio.Task:
+        from core.signals import relay
+
+        return await relay(self.client, VIDEO_CHANNEL, _video.wake)
 
     def key(self, sn: str) -> str:
         return f"l4d:video:v2:{sn}"
@@ -172,6 +180,8 @@ class VideoStore:
                         ):
                             pipe.expire(f"{key}:{kind}:{value}", ttl)
                     pipe.set(key, encoded, ex=ttl)
+                    if self.forward:
+                        pipe.publish(VIDEO_CHANNEL, sn)
                     await pipe.execute()
                     _video.wake(sn)
                     return result

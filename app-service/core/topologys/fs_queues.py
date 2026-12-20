@@ -8,6 +8,7 @@ from core.crud.device_repo import DeviceRepo
 from core.diagnostics.mqtt_bridge import handle_device_output_message
 from core.fs_broker import fs_router
 from core.logging_config import log_rpc_debug, setup_module_logger
+from core.portal_changes import changed
 from core.remote_input.mqtt_bridge import handle_device_ctl_message
 from core.remote_input.video_control import video_control
 from core.services.billing_publish import publish_billing_event
@@ -20,7 +21,6 @@ from core.services.remote_session_event_service import remote_session_event_serv
 from core.topologys.declare import (
     q_ack,
     q_app,
-    q_ctl,
     q_device_conn_events,
     q_evt,
     q_fm,
@@ -29,7 +29,6 @@ from core.topologys.declare import (
     q_result,
     q_svc,
 )
-from core.portal_changes import changed
 from core.topologys.fs_depends import Corr_id_dep, Session_dep, Sn_dep
 
 log = setup_module_logger(__name__, "topology_queues.log")
@@ -70,9 +69,7 @@ async def _publish_billing_for_sn(
             counter_type=counter_type,
             payload_bytes=payload_bytes,
         )
-    except (
-        Exception
-    ) as e:  # noqa: BLE001 - billing failures must not discard device messages
+    except Exception as e:  # noqa: BLE001 - billing cannot discard device messages
         log.debug("Billing %s publish error (non-critical): %r", counter_type, e)
 
 
@@ -199,9 +196,8 @@ if _REGISTER_SUBSCRIBERS:
                     await handle_device_ctl_message(
                         routing_key=f"dev.{sn}.res", payload=raw_json
                     )
-            except (
-                Exception
-            ) as error:  # noqa: BLE001 - optional control relay must not undo stored RES
+            # A failed optional relay must not roll back a persisted result.
+            except Exception as error:  # noqa: BLE001
                 log.debug(
                     "Optional RES control relay failed: sn=%s error=%r", sn, error
                 )
@@ -213,28 +209,6 @@ if _REGISTER_SUBSCRIBERS:
     ):
         routing_key = getattr(msg, "routing_key", None) or f"dev.{sn}.out"
         await handle_device_output_message(routing_key=routing_key, payload=msg.body)
-
-    @fs_router.subscriber(q_ctl)
-    async def remote_input_ctl(msg: RabbitMessage, sn: Sn_dep, corr_id: Corr_id_dep):
-        routing_key = getattr(msg, "routing_key", None) or f"dev.{sn}.ctl"
-        accepted = await handle_device_ctl_message(
-            routing_key=routing_key,
-            payload=msg.body,
-            correlation_id=str(corr_id) if corr_id else None,
-        )
-        if accepted:
-            try:
-                data = json.loads(msg.body)
-                kind = data.get("type")
-            except (AttributeError, ValueError, TypeError):
-                return
-            if kind == "stream_quality_report":
-                from core.portal_changes import quality_changed
-                quality_changed(sn, data.get("stream_instance_id"), data.get("quality_revision") is not None)
-            elif kind in {"camera_enrollment_hello", "camera_enrollment_proof", "camera_readiness_proof"}:
-                changed(sn, "enrollment")
-            elif kind == "stream_state":
-                changed(sn, "stream")
 
     @fs_router.subscriber(q_app)
     async def app_connect_handler(

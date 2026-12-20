@@ -36,6 +36,12 @@ async def relay(client, channel: str, receive) -> asyncio.Task:
         pubsub = client.pubsub()
         try:
             await pubsub.subscribe(channel)
+            # subscribe() writes to the socket. Wait for Redis to confirm the
+            # subscription before exposing the route to a fast publisher.
+            async with asyncio.timeout(5):
+                confirmation = await pubsub.get_message(timeout=None)
+                if not confirmation or confirmation["type"] != "subscribe":
+                    raise RuntimeError("Missing Redis subscription confirmation")
             return pubsub
         except BaseException:
             await pubsub.aclose()

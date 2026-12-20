@@ -176,9 +176,8 @@ async def _periodic_device_reconciliation_job() -> None:
 
 
 async def _remote_input_cleanup_loop() -> None:
-    """Periodic cleanup of expired remote input leases and pending commands."""
+    """Periodic cleanup of expired leases and video state."""
     from core.remote_input.leases import lease_registry
-    from core.remote_input.pending import pending_registry
     from core.remote_input.publisher import send_ctl_command
     from core.remote_input.service import remote_input_service
     from core.remote_input.video_control import video_control
@@ -188,7 +187,6 @@ async def _remote_input_cleanup_loop() -> None:
             await asyncio.sleep(1.0)
             await lease_registry.cleanup_expired()
             await video_control.cleanup(remote_input_service, send_ctl_command)
-            await pending_registry.expire()
 
 
 def _schedule() -> AsyncIOScheduler:
@@ -218,6 +216,8 @@ def _schedule() -> AsyncIOScheduler:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     from core import portal_changes
+    from core.remote_input.pending import pending_registry
+    from core.remote_input.video_control import video_control
 
     # Direct ASGI startup (including tests) keeps a single combined lifecycle.
     role = getattr(app.state, "role", "combined")
@@ -231,6 +231,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             importlib.import_module("core.topologys.fs_queues")
         if background:
             importlib.import_module("core.topologys.internal_bus")
+            importlib.import_module("core.topologys.ctl")
         log.info(
             "role=%s subscribers=%d",
             role,
@@ -243,6 +244,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             async with asyncio.timeout(settings.gunicorn.timeout - 2):
                 while not os.pread(fd, 1, 2):
                     await asyncio.sleep(0.05)
+        pending_registry.forward = video_control.store.forward = role == "coordinator"
+        if role == "http":
+            tasks.append(await pending_registry.listen())
+            tasks.append(await video_control.store.listen())
         await _start_broker_with_retry()
         # Each process drains only its own post-commit hints.
         workers: list[Callable[[], Awaitable[None]]] = [
@@ -253,8 +258,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             await declare_x_q()
             if fd is None or not os.pread(fd, 1, 2):
                 if settings.remote_input.video_v2_enabled:
-                    from core.remote_input.video_control import video_control
-
                     await video_control.store.reset_server_epoch()
                 await _sync_rmq_device_definitions_on_startup()
                 workers.append(_initial_device_connections_sync_cold_boot)
@@ -266,12 +269,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             scheduler = _schedule()
         if web:
             workers.append(_remote_input_cleanup_loop)
-            if settings.camera.monotonic_runtime_enabled:
-                from core.camera.changes import listen
+        if settings.camera.monotonic_runtime_enabled:
+            from core.camera.changes import listen
 
-                workers.append(listen)
+            workers.append(listen)
 
-        tasks = [asyncio.ensure_future(worker()) for worker in workers]
+        tasks.extend(asyncio.ensure_future(worker()) for worker in workers)
         yield
     finally:
         for task in tasks:

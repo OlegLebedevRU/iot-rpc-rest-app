@@ -18,8 +18,10 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux Gunicorn"
 
 
 def _serve(port: int, root: Path) -> None:
+    import asyncio
     import logging
     from unittest.mock import AsyncMock, patch
+    from uuid import uuid4
 
     import core.logging_config as logs
 
@@ -32,6 +34,8 @@ def _serve(port: int, root: Path) -> None:
     ):
         import create_api_app as api
         import run_main
+        from core.remote_input.mqtt_bridge import handle_device_ctl_message
+        from core.remote_input.pending import pending_registry
         from core.remote_input.video_control import video_control
 
         app = run_main.main_app
@@ -41,8 +45,6 @@ def _serve(port: int, root: Path) -> None:
         api.settings.camera.monotonic_runtime_enabled = False
 
         async def idle():
-            import asyncio
-
             await asyncio.Future()
 
         async def report(name):
@@ -54,6 +56,7 @@ def _serve(port: int, root: Path) -> None:
             expected = (
                 "internal_bus" if app.state.role == "coordinator" else "fs_queues"
             )
+            assert ("core.topologys.ctl" in sys.modules) == (expected == "internal_bus")
             for name in ("internal_bus", "fs_queues"):
                 assert ("core.topologys." + name in sys.modules) == (name == expected)
 
@@ -61,13 +64,56 @@ def _serve(port: int, root: Path) -> None:
         api._sync_rmq_device_definitions_on_startup = lambda: report("acl")
         api.declare_x_q = lambda: report("bindings")
         video_control.store.reset_server_epoch = lambda: report("epoch")
+        from fakeredis.aioredis import FakeRedis
+
+        socket_path = os.environ.get("APP1_TEST_REDIS_SOCKET")
+        if socket_path:
+            from redis.asyncio import Redis
+
+            client = Redis(unix_socket_path=socket_path, decode_responses=True)
+            api.redis_helper.set_client(client)
+        else:
+            api.redis_helper.set_client(FakeRedis(decode_responses=True))
         api.redis_helper.init_pool = AsyncMock()
         api.inventory_delivery_loop = api.delivery_loop = (
             api._initial_device_connections_sync_cold_boot
         ) = api._remote_input_cleanup_loop = idle
 
+        # Optional isolated Redis on the Linux runner. Only AMQP is simulated.
+        async def return_ack():
+            client = api.redis_helper.get_client()
+            while True:
+                item = await client.blpop("test:issue")
+                assert item is not None
+                _, command = item
+                assert await handle_device_ctl_message(
+                    routing_key="dev.sim.ctl",
+                    payload={
+                        "v": 1,
+                        "type": "ack",
+                        "command_id": command,
+                        "sn": "sim",
+                        "result": "renewed",
+                        "terminal_time_ms": os.getpid(),
+                    },
+                )
+
+        if socket_path:
+            api.delivery_loop = return_ack
+
         @app.get("/__test_worker")
         async def identity():
+            if socket_path:
+                lease, command = uuid4(), uuid4()
+                client = api.redis_helper.get_client()
+                await client.set("l4d:lease:active:sim", str(lease), ex=10)
+                f = await pending_registry.register(
+                    command, lease, "sim", "lease_renew"
+                )
+                await client.rpush("test:issue", str(command))
+                ack = await asyncio.wait_for(f, 2)
+                assert ack.result == "renewed" and ack.terminal_time_ms != os.getpid()
+                await report(f"reply-{ack.terminal_time_ms}")
             return {"pid": os.getpid(), "role": app.state.role}
 
         run_main.main()
@@ -105,6 +151,11 @@ def test_http_replacement_does_not_repeat_bootstrap(tmp_path):
         assert worker(first) != first
         events = (tmp_path / "events").read_text().splitlines()
         assert sum(e.startswith("start http ") for e in events) == 2
+        if os.environ.get("APP1_TEST_REDIS_SOCKET"):
+            pid = next(
+                e.split()[-1] for e in events if e.startswith("start coordinator ")
+            )
+            assert sum(e.startswith(f"reply-{pid} ") for e in events) >= 2
         for event in ("start", "bindings", "acl", "epoch"):
             assert sum(e.startswith(event + " coordinator ") for e in events) == 1
     finally:

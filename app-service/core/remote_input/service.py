@@ -489,7 +489,7 @@ class RemoteInputService:
 
         future = (
             None
-            if isinstance(cmd, CameraRuntimeCommand)
+            if not wait_ack or isinstance(cmd, CameraRuntimeCommand)
             else await self.pending.register(
                 command_id=cmd.command_id,
                 lease_id=touched.lease_id,
@@ -543,9 +543,7 @@ class RemoteInputService:
                 else:
                     if future is None:
                         raise RuntimeError("Missing renewal receipt")
-                    res = await asyncio.wait_for(
-                        asyncio.shield(future), timeout=ack_wait
-                    )
+                    res = await asyncio.wait_for(future, timeout=ack_wait)
                 if res.result in (
                     "renewed",
                     "accepted",
@@ -1010,6 +1008,8 @@ class RemoteInputService:
         except TimeoutError:
             raise HTTPException(status_code=504, detail="terminal_timeout")
 
+        if res.result == "unconfirmed":
+            raise HTTPException(409, detail=res.code or "stream_stop_unconfirmed")
         if res.result == "nack" and res.code not in (
             "already_stopped",
             "stream_not_running",

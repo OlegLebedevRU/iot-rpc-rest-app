@@ -73,6 +73,13 @@ class CameraRuntime:
         if value.get("sn", sn) != sn:
             raise ValueError("camera_runtime_sn_mismatch")
         async with self.store.locked(sn) as (row, now):
+            # Check ownership under the same row lock as enqueue. No second
+            # read and validation of the live document for every ACK.
+            if (
+                action == "ack"
+                and value["command_id"] not in row.state["command_order"]
+            ):
+                return False
             job_id = enqueue(
                 row.state,
                 action,
@@ -296,8 +303,6 @@ class CameraRuntime:
 
     async def accept_ack(self, sn: str, value: dict) -> bool:
         try:
-            if value["command_id"] not in (await self.store.get(sn))["command_order"]:
-                return False
             safe = {
                 k: value[k]
                 for k in (

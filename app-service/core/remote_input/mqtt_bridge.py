@@ -14,7 +14,6 @@ from core.remote_input.leases import (
 )
 from core.remote_input.pending import (
     PendingCommandRegistryProtocol,
-    PendingResult,
     pending_registry,
 )
 from core.remote_input.presence import (
@@ -172,6 +171,7 @@ async def handle_device_ctl_message(
     cmd_registry: PendingCommandRegistryProtocol = pending_registry,
     l_registry: LeaseRegistryProtocol = lease_registry,
     correlation_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> bool:
     try:
         sn = extract_sn_from_ctl_routing_key(routing_key)
@@ -181,6 +181,8 @@ async def handle_device_ctl_message(
 
         try:
             raw = _object(payload)
+            if metadata is not None:
+                metadata.update(raw)
             if raw.get("type") == "stream_quality_report":
                 if raw.get("quality_revision") is not None:
                     from core.camera.quality import camera_quality
@@ -278,92 +280,13 @@ async def handle_device_ctl_message(
                 except ValueError:
                     pass  # Unconfigured/unknown command remains in the existing plane.
 
-            if isinstance(envelope, CtlAck):
-                if envelope.result == "nack":
-                    res = PendingResult(
-                        result="nack",
-                        code=str(envelope.code) if envelope.code else "unknown_error",
-                        message=envelope.message or "",
-                        terminal_time_ms=envelope.terminal_time_ms,
-                    )
-                    resolved = await cmd_registry.resolve(
-                        envelope.command_id, res, lease_id=envelope.lease_id
-                    )
-                    if not resolved:
-                        log.debug(
-                            "Duplicate or unknown NACK for command_id=%s sn=%s code=%s",
-                            envelope.command_id,
-                            sn,
-                            envelope.code,
-                        )
-                    else:
-                        log.warning(
-                            "NACK resolved for command_id=%s lease_id=%s sn=%s code=%s message=%s",
-                            envelope.command_id,
-                            envelope.lease_id,
-                            sn,
-                            envelope.code,
-                            envelope.message,
-                        )
-                    return resolved
-
-                if envelope.inventory is not None:
-                    await p_registry.update_inventory(sn, envelope.inventory)
-
-                res = PendingResult(
-                    result=envelope.result,
-                    terminal_time_ms=envelope.terminal_time_ms,
-                    stream_instance_id=envelope.stream_instance_id,
-                    state=envelope.state,
-                    inventory=envelope.inventory,
-                    applied_deadline_ms=envelope.applied_deadline_ms,
-                    expires_at_ms=envelope.expires_at_ms,
-                )
-                resolved = await cmd_registry.resolve(
-                    envelope.command_id, res, lease_id=envelope.lease_id
-                )
-                if not resolved:
-                    log.debug(
-                        "Duplicate or unknown ACK for command_id=%s sn=%s",
-                        envelope.command_id,
-                        sn,
-                    )
-                else:
-                    log.info(
-                        "ACK resolved for command_id=%s lease_id=%s sn=%s result=%s",
-                        envelope.command_id,
-                        envelope.lease_id,
-                        sn,
-                        envelope.result,
-                    )
-                return resolved
-            else:
-                res = PendingResult(
-                    result="nack",
-                    code=str(envelope.code),
-                    message=envelope.message,
-                    terminal_time_ms=envelope.terminal_time_ms,
-                )
-                resolved = await cmd_registry.resolve(
-                    envelope.command_id, res, lease_id=envelope.lease_id
-                )
-                if not resolved:
-                    log.debug(
-                        "Duplicate or unknown NACK for command_id=%s sn=%s code=%s",
-                        envelope.command_id,
-                        sn,
-                        envelope.code,
-                    )
-                else:
-                    log.warning(
-                        "NACK resolved for command_id=%s lease_id=%s sn=%s code=%s message=%s",
-                        envelope.command_id,
-                        envelope.lease_id,
-                        sn,
-                        envelope.code,
-                        envelope.message,
-                    )
-                return resolved
+            if (
+                isinstance(envelope, CtlAck)
+                and envelope.result != "nack"
+                and envelope.inventory is not None
+            ):
+                await p_registry.update_inventory(sn, envelope.inventory)
+            return await cmd_registry.reply(envelope)
 
         elif isinstance(envelope, CtlHeartbeat):
             if await p_registry.heartbeat(sn, envelope):
