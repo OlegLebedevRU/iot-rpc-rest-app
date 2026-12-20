@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import logging
 import os
 import time
@@ -20,6 +21,54 @@ from core.camera.runtime_wire import CameraRuntimeCommand, digest
 from core.config import settings
 
 log = logging.getLogger(__name__)
+
+
+async def retain_live(value: dict) -> None:
+    """Extend metadata only. Never rewrite START or wake status subscribers."""
+    from typing import cast
+
+    from fastapi import HTTPException
+    from redis.exceptions import WatchError
+
+    from core.camera.control import camera_control, epoch_of
+    from core.remote_input.service import remote_input_service
+    from core.remote_input.video_control import video_control
+
+    store = video_control.store
+    key = store.key(value["sn"])
+    for _ in range(10):
+        async with store.client.pipeline(transaction=True) as pipe:
+            try:
+                await pipe.watch(key, "l4d:video:server-epoch")
+                record = store.decode(cast(str | None, await pipe.get(key))).get(
+                    "camera_stream"
+                )
+                if (
+                    not record
+                    or record.get("state") not in ("starting", "running")
+                    or not record.get("admission_revision")
+                    or record.get("media_clock_id") != value.get("media_clock_id")
+                    or hashlib.sha256(epoch_of(record).start_json.encode()).hexdigest()
+                    != value["start_hash"]
+                ):
+                    raise ValueError("camera_stream_not_live")
+                lease = await camera_control.publisher_lease(
+                    remote_input_service, value, pipe
+                )
+                if (
+                    not lease
+                    or str(lease.stream_instance_id) != value["stream_instance_id"]
+                ):
+                    raise ValueError("camera_stream_not_live")
+                pipe.multi()
+                pipe.expire(key, 300, gt=True)
+                await pipe.execute()
+                return
+            except HTTPException as exc:
+                raise ValueError("camera_stream_not_live") from exc
+            except WatchError:
+                continue
+    raise ValueError("camera_retention_busy")
 
 
 class CameraRuntime:
@@ -199,12 +248,23 @@ class CameraRuntime:
 
                         if not quality_enabled(sn):
                             raise ValueError("camera_quality_disabled")
-                    if job["action"] in ("start", "renew", "quality"):
+                    live_renew = job["action"] == "renew_live"
+                    action = "renew" if live_renew else job["action"]
+                    if action in ("start", "renew", "quality"):
                         value["budget_ms"] = await self.authority(sn, value)
                     updated = copy.deepcopy(state)
-                    result = CameraMachine(
-                        updated, tick, origin[1] + tick - origin[0]
-                    ).apply(job["action"], value)
+                    machine = CameraMachine(updated, tick, origin[1] + tick - origin[0])
+                    result = machine.apply(action, value)
+                    if live_renew:
+                        # Publish only after the Redis fence and durable commit.
+                        # Failure discards the candidate sequence, deadline and outbox.
+                        if not isinstance(result, dict):
+                            raise ValueError("camera_command_invalid")
+                        await retain_live(value)
+                        if not machine.apply(
+                            "release", {"command_id": result["command_id"]}
+                        ):
+                            raise ValueError("camera_renewal_missing")
                     state = row.state = updated
                     state["results"][job["id"]] = {"value": result}
                 except ValueError as exc:
@@ -315,6 +375,11 @@ class CameraRuntime:
             value["media_clock_id"] = epoch.media_clock_id
             if action == "start":
                 value["media_lease_expires_at"] = epoch.start["lease_expires_at"]
+        if action == "renew_live":
+            value.update(
+                contract_version=epoch.start["contract_version"],
+                start_hash=hashlib.sha256(epoch.start_json.encode()).hexdigest(),
+            )
         if action == "start":
             value.update(
                 command_id=epoch.start["operation_id"],

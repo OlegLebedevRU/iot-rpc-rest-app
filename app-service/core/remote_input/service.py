@@ -438,29 +438,19 @@ class RemoteInputService:
             await video_control.store.change(touched.sn, renew)
             return self._build_lease_response(touched, renew_status="server_accepted")
 
-        cmd = CtlLeaseRenew(
-            command_id=uuid4(),
-            lease_id=touched.lease_id,
-            ttl_sec=getattr(touched, "ttl_sec", ttl_sec),
-            expires_at_ms=int(touched.expires_at.timestamp() * 1000),
-            timestamp=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        )
-
         camera_record = document.get("camera_stream")
-        if camera3 and (
-            not camera_record
-            or camera_record.get("state") not in ("starting", "running")
-            or camera_record["start"]["lease_id"] != str(touched.lease_id)
+        if camera_record and (
+            camera_record["start"]["lease_id"] != str(touched.lease_id)
             or camera_record["start"]["publisher"]["stream_instance_id"]
             != str(touched.stream_instance_id)
         ):
-            raise HTTPException(409, "camera_stream_not_live")
-        if (
-            camera_record
-            and camera_record["start"]["lease_id"] == str(touched.lease_id)
-            and camera_record["start"]["publisher"]["stream_instance_id"]
-            == str(touched.stream_instance_id)
+            camera_record = None
+        if camera3 and (
+            not camera_record
+            or camera_record.get("state") not in ("starting", "running")
         ):
+            raise HTTPException(409, "camera_stream_not_live")
+        if camera_record:
             from core.camera.control import epoch_of
             from core.camera.producer import renew_command
 
@@ -468,21 +458,35 @@ class RemoteInputService:
             if camera_record.get("admission_revision"):
                 from core.camera.runtime import camera_runtime
 
-                cmd = await camera_runtime.command("renew", camera_epoch, touched)
+                try:
+                    cmd = await camera_runtime.command(
+                        "renew_live", camera_epoch, touched
+                    )
+                except ValueError as exc:
+                    raise HTTPException(409, str(exc)) from exc
             else:
                 cmd = renew_command(camera_epoch, touched, int(time.time() * 1000))
-            from core.camera.control import camera_control
+                from core.camera.control import camera_control
 
-            # Refresh only the existing publisher metadata after a validated
-            # renewal. This changes no immutable START or authority deadline.
-            retained = await camera_control.update(
-                camera_epoch,
-                expected_states=("starting", "running"),
-                authority_service=self,
-                last_renew_command_id=str(cmd.command_id),
+                # Refresh only the existing publisher metadata after a validated
+                # renewal. This changes no immutable START or authority deadline.
+                retained = await camera_control.update(
+                    camera_epoch,
+                    expected_states=("starting", "running"),
+                    authority_service=self,
+                    last_renew_command_id=str(cmd.command_id),
+                )
+                if retained is None:
+                    raise HTTPException(409, "camera_stream_not_live")
+
+        else:
+            cmd = CtlLeaseRenew(
+                command_id=uuid4(),
+                lease_id=touched.lease_id,
+                ttl_sec=getattr(touched, "ttl_sec", ttl_sec),
+                expires_at_ms=int(touched.expires_at.timestamp() * 1000),
+                timestamp=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             )
-            if retained is None:
-                raise HTTPException(409, "camera_stream_not_live")
 
         from core.camera.runtime_wire import CameraRuntimeCommand
 
@@ -498,28 +502,29 @@ class RemoteInputService:
             )
         )
 
-        try:
-            if isinstance(cmd, CameraRuntimeCommand):
-                await send_ctl_command(touched.sn, cmd, ttl_ms=60000)
-            elif (
-                self.publisher is not None
-                and self.publisher is not default_control_publisher
-            ):
-                await self.publisher.publish_control_command(touched.sn, cmd)
-            else:
-                await send_ctl_command(touched.sn, cmd, ttl_ms=int(cmd.ttl_sec * 1000))
-        except Exception as exc:  # noqa: BLE001
-            log.warning(
-                "Failed to publish ctl lease_renew for sn=%s: %s", touched.sn, exc
-            )
-            touched.expires_at = old_expires_at
-            await self.pending.resolve(
-                cmd.command_id,
-                PendingResult(
-                    result="unconfirmed", code="publish_error", message=str(exc)
-                ),
-            )
-            raise HTTPException(status_code=503, detail="broker publish failed")
+        if not isinstance(cmd, CameraRuntimeCommand):
+            try:
+                if (
+                    self.publisher is not None
+                    and self.publisher is not default_control_publisher
+                ):
+                    await self.publisher.publish_control_command(touched.sn, cmd)
+                else:
+                    await send_ctl_command(
+                        touched.sn, cmd, ttl_ms=int(cmd.ttl_sec * 1000)
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "Failed to publish ctl lease_renew for sn=%s: %s", touched.sn, exc
+                )
+                touched.expires_at = old_expires_at
+                await self.pending.resolve(
+                    cmd.command_id,
+                    PendingResult(
+                        result="unconfirmed", code="publish_error", message=str(exc)
+                    ),
+                )
+                raise HTTPException(status_code=503, detail="broker publish failed")
 
         # Check race with concurrent release
         current = await self.leases.get(lease_id)

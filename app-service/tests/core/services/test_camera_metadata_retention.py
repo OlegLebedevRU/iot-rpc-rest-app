@@ -8,29 +8,30 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import core.camera.runtime as issuer
 import pytest
-from fastapi import HTTPException
-
 from core.camera.control import camera_control, epoch_of
-from core.camera.runtime_wire import ADMISSION, CameraRuntimeCommand
+from core.camera.runtime_wire import ADMISSION
 from core.remote_input.pending import PendingCommandRegistry
 from core.remote_input.presence import PresenceRegistry
 from core.remote_input.service import RemoteInputService
 from core.remote_input.video_control import video_control
+from fastapi import HTTPException
 
 from . import test_camera_media_clock as clock_tests
-
+from . import test_camera_runtime as runtime_tests
 from .test_camera_media3 import configured
 
+environment = runtime_tests.environment
 clock_env = clock_tests.clock_env
 
 
 @pytest.fixture
 async def camera_env(clock_env, monkeypatch):
-    from core.camera import media_clock, runtime
+    import core.camera.media_clock as clocks
 
     e = clock_env
-    monkeypatch.setattr(media_clock, "camera_media_clock", e.clock)
+    monkeypatch.setattr(clocks, "camera_media_clock", e.clock)
     initial = await e.clock.export(e.lease, initialize=True)
     e.lease.stream_instance_id = uuid4()
     e.lease.stream_state = "running"
@@ -58,21 +59,20 @@ async def camera_env(clock_env, monkeypatch):
     key = video_control.store.key(e.lease.sn)
     await e.clock.client.set(key, json.dumps({"camera_stream": record}), ex=300)
 
-    async def command(action, epoch, lease):
-        assert action == "renew" and epoch.start == body
-        return CameraRuntimeCommand(
-            {
-                "sn": lease.sn,
-                "type": "lease_renew",
-                "command_id": str(uuid4()),
-                "lease_id": str(lease.lease_id),
-                "stream_instance_id": str(lease.stream_instance_id),
-                "expires_at_ms": e.tick[0] + 60000,
-            }
-        )
+    async def submit(sn, action, value):
+        assert action == "renew_live" and sn == e.lease.sn
+        await issuer.retain_live(value)
+        return {
+            "sn": sn,
+            "type": "lease_renew",
+            "command_id": str(uuid4()),
+            "lease_id": value["lease_id"],
+            "stream_instance_id": value["stream_instance_id"],
+            "expires_at_ms": e.tick[0] + 60000,
+        }
 
-    actor = SimpleNamespace(command=AsyncMock(side_effect=command))
-    monkeypatch.setattr(runtime, "camera_runtime", actor)
+    actor = AsyncMock(side_effect=submit)
+    monkeypatch.setattr(issuer.camera_runtime, "submit", actor)
     sender = AsyncMock()
     monkeypatch.setattr("core.remote_input.service.send_ctl_command", sender)
     service = RemoteInputService(
@@ -108,6 +108,7 @@ async def test_live_camera_survives_620_seconds_without_changing_start_or_budget
         e.wall[0] += 5000
         await keepalive(env)
         stored = await camera_control.record(e.lease.sn)
+        assert stored is not None
         assert stored["start"] == original["start"]
         assert stored["media_clock_id"] == original["media_clock_id"]
         assert 299 <= await e.clock.client.ttl(env.key) <= 300
@@ -116,7 +117,9 @@ async def test_live_camera_survives_620_seconds_without_changing_start_or_budget
             <= await e.clock.client.pttl(f"l4d:lease:active:{e.lease.sn}")
             <= 60000
         )
-    assert env.actor.command.await_count == env.sender.await_count == 124
+    assert env.actor.await_count == 124
+    env.sender.assert_not_awaited()
+    assert await camera_control.record(e.lease.sn) == original
     assert (await e.clock.export(e.lease)).media_clock_id == original["media_clock_id"]
 
 
@@ -145,7 +148,7 @@ async def test_bound_camera_missing_or_mismatched_record_fails_before_touch(
         await keepalive(env)
     assert exc.value.status_code == 409
     touch.assert_not_awaited()
-    env.actor.command.assert_not_awaited()
+    env.actor.assert_not_awaited()
     env.sender.assert_not_awaited()
 
 
@@ -169,22 +172,36 @@ async def test_replacement_during_touch_cannot_fall_back_to_legacy_publish(
     with pytest.raises(HTTPException) as exc:
         await keepalive(env)
     assert exc.value.status_code == 409
-    env.actor.command.assert_not_awaited()
+    env.actor.assert_not_awaited()
     env.sender.assert_not_awaited()
     assert await env.e.clock.client.ttl(env.key) <= 7
 
 
+async def retain(env):
+    import hashlib
+
+    epoch = epoch_of(env.record)
+    await issuer.retain_live(
+        dict(
+            epoch.identity,
+            start_hash=hashlib.sha256(epoch.start_json.encode()).hexdigest(),
+            media_clock_id=epoch.media_clock_id,
+        )
+    )
+
+
 @pytest.mark.anyio
-@pytest.mark.parametrize("fault", ["stop", "replace", "clock", "revoke"])
+@pytest.mark.parametrize("fault", ["stop", "stopping", "replace", "clock", "revoke"])
 async def test_retention_guard_cannot_touch_concurrent_stop_replacement_or_revocation(
     camera_env, monkeypatch, fault
 ):
     env = camera_env
     e = env.e
-    expected = epoch_of(env.record)
     replacement = copy.deepcopy(env.record)
     if fault == "stop":
         replacement["state"] = "stopped"
+    elif fault == "stopping":
+        replacement["state"] = "stopping"
     elif fault == "replace":
         replacement["start"]["descriptor"]["descriptor_revision"] = str(uuid4())
     elif fault == "clock":
@@ -192,13 +209,8 @@ async def test_retention_guard_cannot_touch_concurrent_stop_replacement_or_revoc
     await e.clock.client.set(env.key, json.dumps({"camera_stream": replacement}), ex=7)
     if fault == "revoke":
         await e.clock.client.delete(f"l4d:lease:active:{e.lease.sn}")
-    result = await camera_control.update(
-        expected,
-        expected_states=("starting", "running"),
-        authority_service=env.service,
-        last_renew_command_id=str(uuid4()),
-    )
-    assert result is None
+    with pytest.raises(ValueError, match="camera_stream_not_live"):
+        await retain(env)
     assert await e.clock.client.ttl(env.key) <= 7
     assert await camera_control.record(e.lease.sn) == replacement
 
@@ -207,13 +219,9 @@ async def test_retention_guard_cannot_touch_concurrent_stop_replacement_or_revoc
 async def test_deleted_record_is_never_recreated_by_delayed_renew(camera_env):
     env = camera_env
     await env.e.clock.client.delete(env.key)
-    result = await camera_control.update(
-        epoch_of(env.record),
-        expected_states=("starting", "running"),
-        authority_service=env.service,
-        last_renew_command_id=str(uuid4()),
-    )
-    assert result is None and not await env.e.clock.client.exists(env.key)
+    with pytest.raises(ValueError, match="camera_stream_not_live"):
+        await retain(env)
+    assert not await env.e.clock.client.exists(env.key)
 
 
 @pytest.mark.anyio
@@ -235,13 +243,10 @@ async def test_watch_retry_preserves_a_concurrent_replacement(camera_env, monkey
         return lease
 
     monkeypatch.setattr(camera_control, "publisher_lease", guard)
-    result = await camera_control.update(
-        epoch_of(env.record),
-        expected_states=("starting", "running"),
-        authority_service=env.service,
-        last_renew_command_id=str(uuid4()),
-    )
-    assert calls >= 2 and result is None
+    with pytest.raises(ValueError, match="camera_stream_not_live"):
+        await retain(env)
+    # Retry detects the new START before re-reading the publisher.
+    assert calls == 1
     assert await camera_control.record(env.e.lease.sn) == replacement
     assert await env.e.clock.client.ttl(env.key) <= 7
 
@@ -253,13 +258,7 @@ async def test_metadata_refresh_does_not_extend_authority_deadline_or_ttl(camera
     await env.e.clock.client.pexpire(env.key, 2000)
     active_before = await env.e.clock.client.pttl(active_key)
     clock_before = await env.e.clock.export(env.e.lease)
-    result = await camera_control.update(
-        epoch_of(env.record),
-        expected_states=("starting", "running"),
-        authority_service=env.service,
-        last_renew_command_id=str(uuid4()),
-    )
-    assert result is not None
+    await retain(env)
     assert 299 <= await env.e.clock.client.ttl(env.key) <= 300
     assert await env.e.clock.client.pttl(active_key) <= active_before
     clock_after = await env.e.clock.export(env.e.lease)
@@ -276,3 +275,25 @@ async def test_refreshed_metadata_survives_its_original_short_expiry(camera_env)
     assert await camera_control.record(env.e.lease.sn)
     assert await env.e.clock.client.ttl(env.key) >= 297
     assert await env.e.clock.client.pttl(f"l4d:lease:active:{env.e.lease.sn}") < 59000
+
+
+@pytest.mark.anyio
+async def test_live_renew_is_one_fenced_job(environment, monkeypatch):
+
+    e = environment
+    await runtime_tests.enroll(e)
+    value, first = await runtime_tests.start(e)
+    e.clock.advance(5000)
+    before = len(e.sent)
+    guard = AsyncMock(side_effect=ValueError("camera_stream_not_live"))
+    monkeypatch.setattr(issuer, "retain_live", guard)
+    with pytest.raises(ValueError, match="camera_stream_not_live"):
+        await e.runtime.submit(runtime_tests.SN, "renew_live", value)
+    assert len(e.sent) == before
+    guard.side_effect = None
+    renew = await e.runtime.submit(runtime_tests.SN, "renew_live", value)
+    assert renew["command_seq"] == first["command_seq"] + 1
+    assert len(e.sent) == before + 1
+    assert e.sent[-1] == renew
+    assert not e.store.row.state["outbox"]
+    assert guard.await_count == 2

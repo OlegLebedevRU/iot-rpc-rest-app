@@ -215,17 +215,45 @@ def verify_ws_internal_auth(ws: WebSocket) -> bool:
 # РІвЂќР‚РІвЂќР‚ REST Endpoints РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚
 
 
+VideoSnapshot = (
+    CameraStateView14
+    | CameraStateView13
+    | CameraStateView12
+    | CameraStateView11
+    | CameraStateView
+    | VideoStateView
+)
+
+
+class StatusWithVideo(StatusResponse):
+    video_state: VideoSnapshot | None
+
+
 @router.get(
     "/devices/{sn}/status",
-    response_model=StatusResponse,
+    response_model=StatusWithVideo | StatusResponse,
 )
 async def get_device_status(
     sn: str,
     org_id: Internal_Org_dep,
     _: Internal_Auth_dep,
     session: Session_dep,
+    request: Request,
+    include_video: bool = False,
 ) -> StatusResponse:
-    return await remote_input_service.get_status(session, sn=sn, org_id=org_id)
+    result = await remote_input_service.get_status(session, sn=sn, org_id=org_id)
+    if not include_video or not result.lease.lease_id or result.lease.scope == "view":
+        return result
+    lease = await _state_owner(result.lease.lease_id, org_id, request)
+    if lease.sn != sn:
+        raise HTTPException(409, "lease_mismatch")
+    try:
+        video = await _read_video_state(lease, request)
+    except HTTPException as exc:
+        if exc.status_code != 404 or exc.detail != "video_state_not_found":
+            raise
+        video = None
+    return StatusWithVideo(**result.model_dump(), video_state=video)
 
 
 @router.post(
@@ -296,14 +324,7 @@ class LeaseWithVideo(LeaseResponse):
     video_lease: CameraLeaseView12 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    video_state: (
-        CameraStateView14
-        | CameraStateView13
-        | CameraStateView12
-        | CameraStateView11
-        | CameraStateView
-        | VideoStateView
-    )
+    video_state: VideoSnapshot
 
 
 @router.post(
@@ -426,13 +447,7 @@ async def get_device_inventory(
 
 @router.post(
     "/lease/{lease_id}/stream/start",
-    response_model=StreamStartResponse
-    | VideoStateView
-    | CameraStateView
-    | CameraStateView11
-    | CameraStateView12
-    | CameraStateView13
-    | CameraStateView14,
+    response_model=StreamStartResponse | VideoSnapshot,
 )
 async def post_stream_start(
     lease_id: UUID,
@@ -443,15 +458,7 @@ async def post_stream_start(
     quality_writer_key: Annotated[
         UUID | None, Header(alias="X-Video-Quality-Writer")
     ] = None,
-) -> (
-    StreamStartResponse
-    | VideoStateView
-    | CameraStateView
-    | CameraStateView11
-    | CameraStateView12
-    | CameraStateView13
-    | CameraStateView14
-):
+) -> StreamStartResponse | VideoSnapshot:
     session_id = extract_caller_session_id(request)
     caller_user_id = extract_caller_user_id(request)
 
@@ -695,26 +702,14 @@ def _lease_fields(lease: Lease) -> dict:
 
 @router.get(
     "/lease/{lease_id}/video-state",
-    response_model=VideoStateView
-    | CameraStateView
-    | CameraStateView11
-    | CameraStateView12
-    | CameraStateView13
-    | CameraStateView14,
+    response_model=VideoSnapshot,
 )
 async def get_video_state(
     lease_id: UUID,
     org_id: Internal_Org_dep,
     _: Internal_Auth_dep,
     request: Request,
-) -> (
-    VideoStateView
-    | CameraStateView
-    | CameraStateView11
-    | CameraStateView12
-    | CameraStateView13
-    | CameraStateView14
-):
+) -> VideoSnapshot:
     return await _read_video_state(
         await _state_owner(lease_id, org_id, request), request
     )
@@ -758,12 +753,7 @@ async def _read_video_state(lease: Lease, request: Request):
 
 @router.post(
     "/lease/{lease_id}/video-stop",
-    response_model=VideoStateView
-    | CameraStateView
-    | CameraStateView11
-    | CameraStateView12
-    | CameraStateView13
-    | CameraStateView14,
+    response_model=VideoSnapshot,
 )
 async def post_video_stop(
     lease_id: UUID,
@@ -771,14 +761,7 @@ async def post_video_stop(
     org_id: Internal_Org_dep,
     _: Internal_Auth_dep,
     request: Request,
-) -> (
-    VideoStateView
-    | CameraStateView
-    | CameraStateView11
-    | CameraStateView12
-    | CameraStateView13
-    | CameraStateView14
-):
+) -> VideoSnapshot:
     if isinstance(body, CameraStop):
         if request.headers.get("X-L4-Camera-Contract") not in (
             REVISION,
