@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import logging
+import os
 import random
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager
@@ -11,7 +12,6 @@ from aio_pika.exceptions import CONNECTION_EXCEPTIONS
 
 # Импортируем маршруты и конфигурацию
 from api import router as api_router
-from apscheduler.jobstores.memory import MemoryJobStore
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
@@ -47,11 +47,6 @@ logging.getLogger("logger_proxy").disabled = True
 
 _RMQ_DEFINITIONS_SYNC_LOCK_KEY = 2026080501
 _RMQ_DEFINITIONS_SYNC_ATTEMPTS = 5
-_SUBSCRIBER_MODULES = (
-    "core.topologys.fs_queues",
-    "core.topologys.internal_bus",
-)
-
 SUMMARY = """
 ## 📚 Основные элементы АПИ
 
@@ -78,24 +73,6 @@ def _isolated(job: str):
         yield
     except Exception as exc:  # noqa: BLE001 - individual jobs fail independently
         log.warning("%s failed: %s", job, type(exc).__name__)
-
-
-def _registered_subscriber_count() -> int:
-    return len(getattr(fs_router.broker, "_subscribers", []))
-
-
-def _ensure_rabbit_subscribers_registered() -> None:
-    """Import all modules that register FastStream subscribers.
-
-    FastStream decorators run at import time.  Keeping these imports explicit in
-    the application factory prevents a startup with declared queues but no
-    consumers after refactors or broker restarts.
-    """
-    before = _registered_subscriber_count()
-    for module_name in _SUBSCRIBER_MODULES:
-        importlib.import_module(module_name)
-    after = _registered_subscriber_count()
-    log.info("RabbitMQ subscribers registered: %d (before=%d)", after, before)
 
 
 async def _start_broker_with_retry() -> None:
@@ -214,45 +191,8 @@ async def _remote_input_cleanup_loop() -> None:
             await pending_registry.expire()
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
-    if settings.gunicorn.workers > 1:
-        log.warning(
-            "Memory-only state (remote_input, diagnostics) requires a single gunicorn worker (WEB_CONCURRENCY=1). "
-            "Current workers=%d. Running with >1 workers will cause lease/pending/presence state desynchronization across workers! "
-            "Consider WEB_CONCURRENCY=1 until Redis-backed state is implemented.",
-            settings.gunicorn.workers,
-        )
-
-    with _isolated("Redis initialization"):
-        await redis_helper.init_pool()
-
-    await _start_broker_with_retry()
-    if settings.remote_input.video_v2_enabled:
-        from core.remote_input.video_control import video_control
-
-        await video_control.store.reset_server_epoch()
-    await declare_x_q()
-    await _sync_rmq_device_definitions_on_startup()
-    from core import portal_changes
-
-    workers = [
-        _initial_device_connections_sync_cold_boot,
-        _remote_input_cleanup_loop,
-        delivery_loop,
-        portal_changes.run,
-        portal_changes.publish_stream,
-        inventory_delivery_loop,
-    ]
-    if settings.camera.monotonic_runtime_enabled:
-        from core.camera.changes import listen
-
-        workers.append(listen)
-    if settings.faststream.topology_watchdog_enabled:
-        workers.append(_rmq_topology_watchdog)
-    tasks = [asyncio.create_task(worker()) for worker in workers]
+def _schedule() -> AsyncIOScheduler:
     scheduler = AsyncIOScheduler()
-    scheduler.configure(jobstores={"default": MemoryJobStore()})
     tick = settings.ttl_job.tick_interval
     jobs = (
         (settings.ttl_job.id_name, act_ttl, IntervalTrigger(minutes=tick), [tick]),
@@ -269,19 +209,69 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             [],
         ),
     )
-    with _isolated("Scheduler startup"):
-        for name, callback, trigger, args in jobs:
-            scheduler.add_job(
-                callback,
-                args=args,
-                coalesce=True,
-                trigger=trigger,
-                id=name,
-                replace_existing=True,
-            )
-        scheduler.start()
+    for name, callback, trigger, args in jobs:
+        scheduler.add_job(callback, args=args, coalesce=True, trigger=trigger, id=name)
+    scheduler.start()
+    return scheduler
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+    from core import portal_changes
+
+    # Direct ASGI startup (including tests) keeps a single combined lifecycle.
+    role = getattr(app.state, "role", "combined")
+    fd = getattr(app.state, "bootstrap_fd", None)
+    web = role != "coordinator"
+    background = role != "http"
+    tasks: list[asyncio.Future] = []
+    scheduler = None
     try:
+        if web:
+            importlib.import_module("core.topologys.fs_queues")
+        if background:
+            importlib.import_module("core.topologys.internal_bus")
+        log.info(
+            "role=%s subscribers=%d",
+            role,
+            len(getattr(fs_router.broker, "_subscribers", [])),
+        )
+        with _isolated("Redis initialization"):
+            await redis_helper.init_pool()
+
+        if role == "http" and fd is not None:
+            async with asyncio.timeout(settings.gunicorn.timeout - 2):
+                while not os.pread(fd, 1, 2):
+                    await asyncio.sleep(0.05)
+        await _start_broker_with_retry()
+        # Each process drains only its own post-commit hints.
+        workers: list[Callable[[], Awaitable[None]]] = [
+            portal_changes.run,
+            portal_changes.publish_stream,
+        ]
+        if background:
+            await declare_x_q()
+            if fd is None or not os.pread(fd, 1, 2):
+                if settings.remote_input.video_v2_enabled:
+                    from core.remote_input.video_control import video_control
+
+                    await video_control.store.reset_server_epoch()
+                await _sync_rmq_device_definitions_on_startup()
+                workers.append(_initial_device_connections_sync_cold_boot)
+                if fd is not None:
+                    os.pwrite(fd, b"1", 2)
+            workers.extend((delivery_loop, inventory_delivery_loop))
+            if settings.faststream.topology_watchdog_enabled:
+                workers.append(_rmq_topology_watchdog)
+            scheduler = _schedule()
+        if web:
+            workers.append(_remote_input_cleanup_loop)
+            if settings.camera.monotonic_runtime_enabled:
+                from core.camera.changes import listen
+
+                workers.append(listen)
+
+        tasks = [asyncio.ensure_future(worker()) for worker in workers]
         yield
     finally:
         for task in tasks:
@@ -289,8 +279,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         for result in await asyncio.gather(*tasks, return_exceptions=True):
             if isinstance(result, Exception):
                 log.warning("Background worker exited: %s", type(result).__name__)
-
-        if scheduler.running:
+        if scheduler and scheduler.running:
             with _isolated("Scheduler shutdown"):
                 scheduler.shutdown()
         broker = fs_router.broker
@@ -380,7 +369,6 @@ def register_static_docs_routes(app: FastAPI) -> None:
 
 
 def create_app(create_custom_static_urls: bool = True) -> FastAPI:
-    _ensure_rabbit_subscribers_registered()
     app = FastAPI(
         title="Leo4",
         version="0.2.1",

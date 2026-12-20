@@ -29,8 +29,13 @@ from core.remote_input.schemas import (
     StreamInfo,
     WsStreamState,
 )
+from core.signals import relay
 
 log = setup_module_logger(__name__, "remote_input.log")
+
+
+def _seen(presence, received_at):
+    return received_at.isoformat() if _revision(presence) else presence.timestamp
 
 
 class PresenceRegistryProtocol(Protocol):
@@ -184,9 +189,7 @@ class PresenceRegistry:
             screen=screen,
             inventory=inventory,
             stream=stream,
-            last_seen_at=received_at.isoformat()
-            if _revision(presence)
-            else presence.timestamp,
+            last_seen_at=_seen(presence, received_at),
             stale=stale,
         )
 
@@ -466,48 +469,6 @@ class PresenceRegistry:
                     self._stream_listeners.pop(sn, None)
 
 
-class _CompatibilityPresenceDict(dict):
-    def __init__(self, registry: RedisPresenceRegistry) -> None:
-        super().__init__()
-        self._registry = registry
-
-    def clear(self) -> None:
-        super().clear()
-        try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(self._registry._delete_all_redis_keys())
-        except RuntimeError:
-            pass
-
-
-class _CompatibilityInventoryDict(dict):
-    def __init__(self, registry: RedisPresenceRegistry) -> None:
-        super().__init__()
-        self._registry = registry
-
-    def clear(self) -> None:
-        super().clear()
-        try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(self._registry._delete_all_redis_keys())
-        except RuntimeError:
-            pass
-
-
-class _CompatibilityStreamDict(dict):
-    def __init__(self, registry: RedisPresenceRegistry) -> None:
-        super().__init__()
-        self._registry = registry
-
-    def clear(self) -> None:
-        super().clear()
-        try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(self._registry._delete_all_redis_keys())
-        except RuntimeError:
-            pass
-
-
 class RedisPresenceRegistry:
     async def heartbeat(self, sn: str, beat: CtlHeartbeat) -> bool:
         """Atomically touch the matching online snapshot or elect one resync sender."""
@@ -562,41 +523,19 @@ class RedisPresenceRegistry:
             ),
         )
 
-    async def _ensure_video_relay(self) -> None:
-        if self._video_relay is not None and not self._video_relay.done():
-            return
-        pubsub = self._client.pubsub()
-        await pubsub.subscribe("l4d:video:v2:events")
-        self._video_relay = asyncio.create_task(self._run_video_relay(pubsub))
-
-    async def _run_video_relay(self, pubsub) -> None:
-        try:
-            while True:
-                message = await pubsub.get_message(
-                    ignore_subscribe_messages=True, timeout=1.0
-                )
-                if message and message.get("type") == "message":
-                    data = json.loads(message["data"])
-                    if data["origin"] != self._video_origin:
-                        notification = WsStreamState.model_validate(data["event"])
-                        async with self._lock:
-                            queues = list(self._stream_listeners.get(data["sn"], []))
-                        for queue in queues:
-                            queue.put_nowait(notification)
-                await asyncio.sleep(0.01)
-        finally:
-            await pubsub.aclose()
+    def _receive_video(self, raw: str) -> None:
+        data = json.loads(raw)
+        if data["origin"] != self._video_origin:
+            notification = WsStreamState.model_validate(data["event"])
+            for queue in self._stream_listeners.get(data["sn"], []):
+                queue.put_nowait(notification)
 
     def __init__(self) -> None:
         self._video_origin = str(uuid4())
         self._video_relay: asyncio.Task | None = None
-        self._presence: dict[str, tuple[CtlPresence, datetime]] = (
-            _CompatibilityPresenceDict(self)
-        )
-        self._last_inventory: dict[str, InventoryInfo] = _CompatibilityInventoryDict(
-            self
-        )
-        self._last_stream: dict[str, StreamInfo] = _CompatibilityStreamDict(self)
+        self._presence: dict[str, tuple[CtlPresence, datetime]] = {}
+        self._last_inventory: dict[str, InventoryInfo] = {}
+        self._last_stream: dict[str, StreamInfo] = {}
         self._listeners: dict[str, list[asyncio.Queue[AgentStatusView]]] = {}
         self._stream_listeners: dict[str, list[asyncio.Queue[WsStreamState]]] = {}
         self._lock = asyncio.Lock()
@@ -604,17 +543,6 @@ class RedisPresenceRegistry:
     @property
     def _client(self):
         return redis_helper.get_client()
-
-    async def _delete_all_redis_keys(self) -> None:
-        try:
-            client = self._client
-            keys = await client.keys("l4d:presence:*")
-            keys += await client.keys("l4d:inventory:*")
-            keys += await client.keys("l4d:stream:*")
-            if keys:
-                await client.delete(*keys)
-        except (RedisConnectionError, RedisTimeoutError) as exc:
-            log.debug("Failed deleting all presence redis keys: %s", exc)
 
     async def _build_view_async(
         self,
@@ -684,9 +612,7 @@ class RedisPresenceRegistry:
             screen=screen,
             inventory=inventory,
             stream=stream,
-            last_seen_at=received_at.isoformat()
-            if _revision(presence)
-            else presence.timestamp,
+            last_seen_at=_seen(presence, received_at),
             stale=stale,
         )
 
@@ -743,8 +669,6 @@ class RedisPresenceRegistry:
                 await client.set(
                     inv_key, presence.inventory.model_dump_json(), ex=86400
                 )
-                async with self._lock:
-                    self._last_inventory[sn] = presence.inventory
 
             if presence.stream is not None:
                 prev_stream_raw = await client.get(stream_key)
@@ -778,8 +702,6 @@ class RedisPresenceRegistry:
                         presence.stream.model_dump_json(),
                         ex=stream_ttl,
                     )
-                    async with self._lock:
-                        self._last_stream[sn] = presence.stream
                     if (
                         prev_stream is None
                         or prev_stream.state != presence.stream.state
@@ -793,13 +715,12 @@ class RedisPresenceRegistry:
                         )
 
             stale_sec = settings.remote_input.presence_stale_sec
+            revision = (_revision(presence) or "") if is_incoming_online else ""
             await client.hset(
                 presence_key,
                 mapping={
                     "data": presence.model_dump_json(),
-                    "presence_rev": (_revision(presence) or "")
-                    if is_incoming_online
-                    else "",
+                    "presence_rev": revision,
                     **(
                         {"beat_seq": 0}
                         if not prev_p or _revision(prev_p) != _revision(presence)
@@ -809,9 +730,6 @@ class RedisPresenceRegistry:
                 },
             )
             await client.expire(presence_key, stale_sec)
-
-            async with self._lock:
-                self._presence[sn] = (presence, now)
 
             view = await self._build_view_async(sn, presence, now, now)
 
@@ -894,9 +812,6 @@ class RedisPresenceRegistry:
             ttl = 90 if event.state == "running" else 300
             await client.set(stream_key, current_stream.model_dump_json(), ex=ttl)
 
-            async with self._lock:
-                self._last_stream[sn] = current_stream
-
             prev_raw = await client.hgetall(presence_key)
             rec_view: AgentStatusView | None = None
             if prev_raw and "data" in prev_raw:
@@ -910,8 +825,6 @@ class RedisPresenceRegistry:
                         "received_at": r_at.isoformat(),
                     },
                 )
-                async with self._lock:
-                    self._presence[sn] = (p, r_at)
                 rec_view = await self._build_view_async(sn, p, r_at, now)
 
             ws_state = WsStreamState(
@@ -958,8 +871,6 @@ class RedisPresenceRegistry:
         presence_key = f"l4d:presence:{sn}"
         try:
             await client.set(inv_key, inventory.model_dump_json(), ex=86400)
-            async with self._lock:
-                self._last_inventory[sn] = inventory
 
             prev_raw = await client.hgetall(presence_key)
             if prev_raw and "data" in prev_raw:
@@ -973,8 +884,6 @@ class RedisPresenceRegistry:
                         "received_at": r_at.isoformat(),
                     },
                 )
-                async with self._lock:
-                    self._presence[sn] = (p, r_at)
         except (RedisConnectionError, RedisTimeoutError) as exc:
             log.error(
                 "Redis connection error during update_inventory for sn=%s: %s",
@@ -1002,8 +911,6 @@ class RedisPresenceRegistry:
                 )
             presence = CtlSnapshot.model_validate_json(raw["data"])
             received_at = _received_at(raw["received_at"])
-            async with self._lock:
-                self._presence[sn] = (presence, received_at)
             return await self._build_view_async(sn, presence, received_at, now)
         except (RedisConnectionError, RedisTimeoutError) as exc:
             log.error(
@@ -1022,8 +929,6 @@ class RedisPresenceRegistry:
             if inv_raw:
                 inv = InventoryInfo.model_validate_json(inv_raw)
                 if inv.displays or inv.cameras:
-                    async with self._lock:
-                        self._last_inventory[sn] = inv
                     return inv
 
             raw = await client.hgetall(presence_key)
@@ -1068,8 +973,6 @@ class RedisPresenceRegistry:
             stream_raw = await client.get(stream_key)
             if stream_raw:
                 s = StreamInfo.model_validate_json(stream_raw)
-                async with self._lock:
-                    self._last_stream[sn] = s
                 return s
             return StreamInfo()
         except (RedisConnectionError, RedisTimeoutError) as exc:
@@ -1095,9 +998,12 @@ class RedisPresenceRegistry:
                     self._listeners.pop(sn, None)
 
     async def subscribe_stream(self, sn: str) -> asyncio.Queue[WsStreamState]:
-        await self._ensure_video_relay()
         q: asyncio.Queue[WsStreamState] = asyncio.Queue()
         async with self._lock:
+            if self._video_relay is None or self._video_relay.done():
+                self._video_relay = await relay(
+                    self._client, "l4d:video:v2:events", self._receive_video
+                )
             self._stream_listeners.setdefault(sn, []).append(q)
         return q
 
@@ -1110,6 +1016,10 @@ class RedisPresenceRegistry:
                 listeners.remove(queue)
                 if not listeners:
                     self._stream_listeners.pop(sn, None)
+            if not self._stream_listeners and self._video_relay:
+                self._video_relay.cancel()
+                await asyncio.gather(self._video_relay, return_exceptions=True)
+                self._video_relay = None
 
 
 presence_registry: PresenceRegistryProtocol = RedisPresenceRegistry()

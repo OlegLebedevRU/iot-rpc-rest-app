@@ -44,12 +44,14 @@ if app_service_path not in sys.path:
     sys.path.insert(0, app_service_path)
 
 
-def pytest_configure(config: pytest.Config) -> None:
-    import fakeredis.aioredis as fake_aioredis
+@pytest.fixture(autouse=True)
+def isolated_redis(monkeypatch: pytest.MonkeyPatch) -> None:
     from core.redis_helper import redis_helper
+    from fakeredis.aioredis import FakeRedis
 
-    fake_test_redis = fake_aioredis.FakeRedis(decode_responses=True)
-    redis_helper.set_client(fake_test_redis)
+    monkeypatch.setattr(
+        redis_helper, "_custom_client", FakeRedis(decode_responses=True)
+    )
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:

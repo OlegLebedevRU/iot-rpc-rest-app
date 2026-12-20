@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
@@ -113,6 +113,12 @@ def log_audit(
         **kwargs,
     }
     log.info("AUDIT: %s", json.dumps(data, ensure_ascii=False))
+
+
+def _delivery_status(result: str) -> Literal["injected", "nack", "unconfirmed"]:
+    if result == "injected":
+        return "injected"
+    return "nack" if result == "nack" else "unconfirmed"
 
 
 class RemoteInputService:
@@ -383,7 +389,7 @@ class RemoteInputService:
         ttl_sec = getattr(lease, "ttl_sec", None) or settings.remote_input.lease_ttl_sec
         old_expires_at = lease.expires_at
         touched = (
-            await camera_media_clock.touch(lease, ttl_sec)
+            cast(Lease | None, await camera_media_clock.touch(lease, ttl_sec))
             if camera3
             else await self.leases.touch(lease_id, ttl_sec)
         )
@@ -395,7 +401,8 @@ class RemoteInputService:
             # This is lease-only keepalive, never a claimed camera RENEW.
             return self._build_lease_response(touched, renew_status="server_accepted")
 
-        video_state = (await video_control.store.get(touched.sn)).get("stream")
+        document = await video_control.store.get(touched.sn)
+        video_state = document.get("stream")
         if (
             video_state
             and video_state["state"] in ("starting", "running")
@@ -440,7 +447,7 @@ class RemoteInputService:
             timestamp=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         )
 
-        camera_record = (await video_control.store.get(touched.sn)).get("camera_stream")
+        camera_record = document.get("camera_stream")
         if camera3 and (
             not camera_record
             or camera_record.get("state") not in ("starting", "running")
@@ -502,7 +509,7 @@ class RemoteInputService:
                 await self.publisher.publish_control_command(touched.sn, cmd)
             else:
                 await send_ctl_command(touched.sn, cmd, ttl_ms=int(cmd.ttl_sec * 1000))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             log.warning(
                 "Failed to publish ctl lease_renew for sn=%s: %s", touched.sn, exc
             )
@@ -530,8 +537,12 @@ class RemoteInputService:
                 from core.camera.runtime_wire import CameraRuntimeCommand
 
                 if isinstance(cmd, CameraRuntimeCommand):
+                    from core.camera.runtime import camera_runtime
+
                     res = await camera_runtime.wait_ack(cmd, ack_wait)
                 else:
+                    if future is None:
+                        raise RuntimeError("Missing renewal receipt")
                     res = await asyncio.wait_for(
                         asyncio.shield(future), timeout=ack_wait
                     )
@@ -764,7 +775,7 @@ class RemoteInputService:
 
             try:
                 res = await asyncio.wait_for(future, timeout=float(timeout_sec))
-            except TimeoutError, asyncio.TimeoutError:
+            except TimeoutError:
                 raise HTTPException(status_code=504, detail="terminal_timeout")
 
             if res.result == "nack":
@@ -880,7 +891,7 @@ class RemoteInputService:
 
         try:
             res = await asyncio.wait_for(future, timeout=float(timeout_sec))
-        except TimeoutError, asyncio.TimeoutError:
+        except TimeoutError:
             raise HTTPException(status_code=504, detail="terminal_timeout")
 
         if res.result == "nack":
@@ -996,40 +1007,27 @@ class RemoteInputService:
 
         try:
             res = await asyncio.wait_for(future, timeout=float(timeout_sec))
-        except TimeoutError, asyncio.TimeoutError:
+        except TimeoutError:
             raise HTTPException(status_code=504, detail="terminal_timeout")
 
-        if res.result == "nack":
-            if res.code in (
-                "already_stopped",
-                "stream_not_running",
-                "stream_not_found",
-            ):
-                log.info(
-                    "stream_stop nack handled idempotently: lease=%s code=%s",
-                    lease_id,
-                    res.code,
-                )
-                lease.stream_instance_id = None
-                lease.stream_mode = None
-                lease.selected_desktop_id = None
-                lease.selected_session_id = None
-                lease.selected_camera_id = None
-                return StreamStopResponse(
-                    result="already_stopped",
-                    state="stopped",
-                )
+        if res.result == "nack" and res.code not in (
+            "already_stopped",
+            "stream_not_running",
+            "stream_not_found",
+        ):
             raise HTTPException(
                 status_code=409, detail=res.code or "stream_stop_failed"
             )
-
-        # Stream stopped
+        previous = lease.stream_instance_id
         lease.stream_instance_id = None
         lease.stream_mode = None
         lease.selected_desktop_id = None
         lease.selected_session_id = None
         lease.selected_camera_id = None
-
+        lease.stream_state = "stopped"
+        await self.leases.save_stream(lease, previous)
+        if res.result == "nack":
+            return StreamStopResponse(result="already_stopped", state="stopped")
         return StreamStopResponse(
             result=res.result or "stopped",
             state=res.state or "stopped",
@@ -1232,18 +1230,18 @@ class RemoteInputService:
         if not allowed:
             raise HTTPException(status_code=429, detail="rate limited")
         now_ms = int(time.time() * 1000)
-        common = dict(
-            command_id=uuid4(),
-            lease_id=lease.lease_id,
-            sn=lease.sn,
-            x=x,
-            y=y,
-            desktop_id=lease.selected_desktop_id,
-            source_id=lease.selected_desktop_id,
-            stream_instance_id=lease.stream_instance_id,
-            issued_at_ms=now_ms,
-            expires_at_ms=now_ms + settings.remote_input.click_ttl_ms,
-        )
+        common: dict[str, Any] = {
+            "command_id": uuid4(),
+            "lease_id": lease.lease_id,
+            "sn": lease.sn,
+            "x": x,
+            "y": y,
+            "desktop_id": lease.selected_desktop_id,
+            "source_id": lease.selected_desktop_id,
+            "stream_instance_id": lease.stream_instance_id,
+            "issued_at_ms": now_ms,
+            "expires_at_ms": now_ms + settings.remote_input.click_ttl_ms,
+        }
         if action == "mouse_drag":
             if to_x is None or to_y is None:
                 raise HTTPException(status_code=422, detail="drag destination missing")
@@ -1329,7 +1327,7 @@ class RemoteInputService:
         timeout_sec = settings.remote_input.click_ack_timeout_ms / 1000.0
         try:
             pending_res = await asyncio.wait_for(future, timeout=timeout_sec)
-        except TimeoutError, asyncio.TimeoutError:
+        except TimeoutError:
             pending_res = None
 
         latency_ms = int((time.monotonic() - t_start) * 1000)
@@ -1369,11 +1367,7 @@ class RemoteInputService:
             owner_user_id=lease.owner_user_id,
         )
 
-        res_type: Literal["injected", "nack", "unconfirmed"] = (
-            "injected"
-            if pending_res.result == "injected"
-            else "nack" if pending_res.result == "nack" else "unconfirmed"
-        )
+        res_type = _delivery_status(pending_res.result)
 
         return ClickResult(
             command_id=command_id,
@@ -1454,7 +1448,7 @@ class RemoteInputService:
         timeout_sec = settings.remote_input.click_ack_timeout_ms / 1000.0
         try:
             pending_res = await asyncio.wait_for(future, timeout=timeout_sec)
-        except TimeoutError, asyncio.TimeoutError:
+        except TimeoutError:
             pending_res = None
 
         latency_ms = int((time.monotonic() - t_start) * 1000)
@@ -1494,11 +1488,7 @@ class RemoteInputService:
             owner_user_id=lease.owner_user_id,
         )
 
-        res_type: Literal["injected", "nack", "unconfirmed"] = (
-            "injected"
-            if pending_res.result == "injected"
-            else "nack" if pending_res.result == "nack" else "unconfirmed"
-        )
+        res_type = _delivery_status(pending_res.result)
 
         return ShortcutResult(
             command_id=command_id,
@@ -1588,7 +1578,7 @@ class RemoteInputService:
         timeout_sec = settings.remote_input.click_ack_timeout_ms / 1000.0
         try:
             pending_res = await asyncio.wait_for(future, timeout=timeout_sec)
-        except TimeoutError, asyncio.TimeoutError:
+        except TimeoutError:
             pending_res = None
 
         latency_ms = int((time.monotonic() - t_start) * 1000)
@@ -1628,11 +1618,7 @@ class RemoteInputService:
             owner_user_id=lease.owner_user_id,
         )
 
-        res_type: Literal["injected", "nack", "unconfirmed"] = (
-            "injected"
-            if pending_res.result == "injected"
-            else "nack" if pending_res.result == "nack" else "unconfirmed"
-        )
+        res_type = _delivery_status(pending_res.result)
 
         return KeyResult(
             command_id=command_id,

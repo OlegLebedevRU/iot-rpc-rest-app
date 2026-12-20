@@ -35,6 +35,7 @@ def _build_rotating_handler(
 ) -> logging.handlers.RotatingFileHandler:
     handler = logging.handlers.RotatingFileHandler(
         filename=log_path,
+        delay=True,
         mode="a",
         maxBytes=10 * 1024 * 1024,
         backupCount=10,
@@ -54,11 +55,8 @@ def get_rpc_debug_logger() -> logging.Logger:
     logger.setLevel(settings.logging.log_level_value)
     logger.propagate = False
 
-    if getattr(logger, "_rpc_debug_configured", False):
-        return logger
-
     if logger.handlers:
-        logger.handlers.clear()
+        return logger
 
     log_dir = _get_log_dir()
     for sn in sorted(RPC_DEBUG_SNS):
@@ -66,7 +64,6 @@ def get_rpc_debug_logger() -> logging.Logger:
         handler.addFilter(SnDebugFilter(sn))
         logger.addHandler(handler)
 
-    setattr(logger, "_rpc_debug_configured", True)
     return logger
 
 

@@ -120,7 +120,7 @@ def test_detached_validation_still_checks_fences_and_shared_copy():
 async def test_poll_reads_only_committed_valid_results():
     from typing import cast
 
-    from core.models.camera_authority import CameraAuthority
+    from core.models.camera_authority import CameraAuthority, CameraHistory
     from core.models.devices import Device
     from sqlalchemy import Table, insert, update
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -140,6 +140,7 @@ async def test_poll_reads_only_committed_valid_results():
             await conn.execute(CreateSchema(schema))
             await conn.run_sync(cast(Table, Device.__table__).create)
             await conn.run_sync(cast(Table, CameraAuthority.__table__).create)
+            await conn.run_sync(cast(Table, CameraHistory.__table__).create)
             await conn.execute(insert(Device).values(device_id=1, sn="fixture"))
             await conn.execute(
                 insert(CameraAuthority).values(sn="fixture", state=state)

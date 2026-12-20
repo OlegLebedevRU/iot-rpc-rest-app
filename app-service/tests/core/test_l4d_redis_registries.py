@@ -6,8 +6,6 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from redis.exceptions import ConnectionError as RedisConnectionError
-
 from core.remote_input.leases import (
     LeaseConflictError,
     RedisLeaseRegistry,
@@ -20,12 +18,12 @@ from core.remote_input.schemas import (
     ScreenInfo,
     StreamInfo,
 )
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 
 @pytest.mark.asyncio
 async def test_redis_lease_acquire_and_touch_atomicity() -> None:
     registry = RedisLeaseRegistry()
-    await registry._delete_all_redis_keys()
 
     sn = "SN_ATOM_01"
     lease = await registry.acquire(
@@ -70,7 +68,6 @@ async def test_redis_lease_acquire_and_touch_atomicity() -> None:
 @pytest.mark.asyncio
 async def test_redis_lease_conflict_and_race_prevention() -> None:
     registry = RedisLeaseRegistry()
-    await registry._delete_all_redis_keys()
 
     sn = "SN_RACE_01"
     lease1 = await registry.acquire(
@@ -116,7 +113,6 @@ async def test_redis_lease_conflict_and_race_prevention() -> None:
 @pytest.mark.asyncio
 async def test_redis_lease_expiration_and_auto_cleanup() -> None:
     registry = RedisLeaseRegistry()
-    await registry._delete_all_redis_keys()
 
     sn = "SN_EXP_01"
     lease = await registry.acquire(
@@ -148,7 +144,6 @@ async def test_redis_lease_expiration_and_auto_cleanup() -> None:
 @pytest.mark.asyncio
 async def test_redis_stream_lease_survives_input_ws_disconnect(monkeypatch) -> None:
     registry = RedisLeaseRegistry()
-    await registry._delete_all_redis_keys()
     mock_send = AsyncMock()
     monkeypatch.setattr("core.remote_input.leases.send_ctl_command", mock_send)
 
@@ -177,7 +172,9 @@ async def test_redis_stream_lease_survives_input_ws_disconnect(monkeypatch) -> N
 
     active_lease = await registry.get(lease.lease_id)
     assert active_lease is not None
-    active_lease.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    await registry._client.hset(
+        lease_key, "expires_at", (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    )
     expired = await registry.cleanup_expired()
     assert len(expired) == 1
     assert expired[0][1] == "expired"
@@ -189,8 +186,6 @@ async def test_redis_presence_and_inventory_recovery_after_restart() -> None:
     # 1. State written by first instance
     presence_reg1 = RedisPresenceRegistry()
     lease_reg1 = RedisLeaseRegistry()
-    await presence_reg1._delete_all_redis_keys()
-    await lease_reg1._delete_all_redis_keys()
 
     sn = "SN_RESTART_01"
     p = CtlPresence(
@@ -282,7 +277,7 @@ async def test_redis_connection_error_handling() -> None:
     registry._active_by_sn.clear()
 
     # Monkeypatch client property to simulate broken connection
-    original_client = registry._client
+    original_client = type(registry)._client
     type(registry)._client = property(lambda self: broken_client)  # type: ignore
 
     try:
@@ -309,13 +304,12 @@ async def test_redis_connection_error_handling() -> None:
 
     finally:
         # Restore client
-        type(registry)._client = property(lambda self: original_client)  # type: ignore
+        type(registry)._client = original_client  # type: ignore
 
 
 @pytest.mark.asyncio
 async def test_redis_lease_revocation_pubsub() -> None:
     registry = RedisLeaseRegistry()
-    await registry._delete_all_redis_keys()
 
     sn = "SN_PUBSUB_01"
     lease = await registry.acquire(
@@ -337,3 +331,43 @@ async def test_redis_lease_revocation_pubsub() -> None:
     # Queue should receive the revocation event
     reason_received = await asyncio.wait_for(q.get(), timeout=2.0)
     assert reason_received == "admin_forced"
+
+
+@pytest.mark.asyncio
+async def test_desktop_v1_reconnect_and_stale_owner_cannot_revert_lease():
+    first = RedisLeaseRegistry()
+    second = RedisLeaseRegistry()
+    lease = await first.acquire(
+        1, 1, "legacy-display", "operator", "admin", 60, scope="stream"
+    )
+    lease.stream_instance_id = uuid4()
+    lease.stream_mode = "desktop"
+    lease.stream_state = "running"
+    assert await first.save_stream(lease, None)
+    key = f"l4d:lease:{lease.lease_id}"
+    observed = await first._client.hgetall(key)
+    renewed = await second.touch(lease.lease_id, 120)
+    assert renewed
+    assert await first.revoke(lease.lease_id, "expired", observed=observed) is None
+    first._leases_by_id.clear()
+    await asyncio.sleep(0)
+    current = await first.get(lease.lease_id)
+    assert current and current.expires_at == renewed.expires_at
+    assert current.stream_instance_id == lease.stream_instance_id
+    assert await first.mark_ws_connected(lease.lease_id)
+    assert not await first.mark_ws_connected(lease.lease_id)
+    await second._client.delete(key)
+    await first.mark_ws_disconnected(lease.lease_id)
+    assert not await first._client.exists(key)
+
+
+@pytest.mark.asyncio
+async def test_last_screen_subscriber_releases_redis_connection():
+    registry = RedisPresenceRegistry()
+    queues = [await registry.subscribe_stream("screen") for _ in range(2)]
+    task = registry._video_relay
+    assert task
+    await registry.unsubscribe_stream("screen", queues[0])
+    assert not task.done()
+    await registry.unsubscribe_stream("screen", queues[1])
+    assert task.done() and not registry._stream_listeners

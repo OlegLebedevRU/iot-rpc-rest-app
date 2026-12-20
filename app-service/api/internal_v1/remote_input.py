@@ -2,21 +2,33 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-from contextlib import suppress
-from datetime import datetime, timezone
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from core.camera.contract import REVISION
 from core.camera.control import (
     CameraStart,
-    CameraStop,
     CameraStateView,
     CameraStateView11,
     CameraStateView12,
     CameraStateView13,
     CameraStateView14,
+    CameraStop,
     camera_control,
+)
+from core.camera.native_contract import (
+    ENROLLMENT02,
+    ENROLLMENT03,
+    ENROLLMENT04,
+    ENROLLMENT05,
+    MEDIA11,
+    MEDIA12,
+    MEDIA13,
+    MEDIA14,
+    selected_headers,
+    selection_for_descriptor,
 )
 from core.camera.projection import (
     CameraCapabilityView,
@@ -26,18 +38,7 @@ from core.camera.projection import (
     CameraCapabilityView14,
     camera_capability,
 )
-from core.camera.native_contract import (
-    MEDIA11,
-    MEDIA12,
-    MEDIA13,
-    MEDIA14,
-    ENROLLMENT03,
-    ENROLLMENT04,
-    ENROLLMENT05,
-    ENROLLMENT02,
-    selected_headers,
-    selection_for_descriptor,
-)
+from core.camera.quality_contract import QualityRequest as CameraQualityRequest
 from core.config import settings
 from core.crud.device_repo import DeviceRepo
 from core.logging_config import setup_module_logger
@@ -46,7 +47,6 @@ from core.remote_input.leases import lease_registry
 from core.remote_input.presence import presence_registry
 from core.remote_input.publisher import send_ctl_command
 from core.remote_input.runtime_quality import QualityRequest
-from core.camera.quality_contract import QualityRequest as CameraQualityRequest
 from core.remote_input.schemas import (
     ALLOWED_VK_CODES,
     ClickRequest,
@@ -86,10 +86,10 @@ from core.remote_input.schemas import (
 )
 from core.remote_input.service import remote_input_service
 from core.remote_input.video_api import (
+    CameraLeaseView12,
     VideoCapabilityView,
     VideoControlRoute,
     VideoLeaseView,
-    CameraLeaseView12,
     VideoStateView,
     require_media_version,
     selected_media_version,
@@ -209,9 +209,7 @@ def verify_ws_internal_auth(ws: WebSocket) -> bool:
         if auth_header.startswith("Bearer "):
             key = auth_header[7:].strip()
     expected = settings.auth.internal_service_key
-    if expected and key != expected:
-        return False
-    return True
+    return not expected or key == expected
 
 
 # РІвЂќР‚РІвЂќР‚ REST Endpoints РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚
@@ -295,7 +293,14 @@ async def upgrade_lease_scope(
 
 
 class LeaseWithVideo(LeaseResponse):
-    video_state: CameraStateView14 | CameraStateView13 | CameraStateView12 | CameraStateView11 | CameraStateView | VideoStateView
+    video_state: (
+        CameraStateView14
+        | CameraStateView13
+        | CameraStateView12
+        | CameraStateView11
+        | CameraStateView
+        | VideoStateView
+    )
 
 
 @router.post(
@@ -464,8 +469,6 @@ async def post_stream_start(
             raise HTTPException(409, str(exc)) from None
         except TimeoutError:
             raise HTTPException(504, "camera_runtime_timeout") from None
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from None
         return CameraStateView.from_record(record)
     if isinstance(body, VideoStart):
         if request.headers.get("X-L4-Camera-Contract") is not None:
@@ -564,7 +567,7 @@ async def get_video_capability(
             refresh,
             source_id=source_id,
             profile_id=profile_id,
-            contract_version=selected_media_version(request),
+            contract_version=3 if selected_media_version(request) == 3 else 2,
         )
     )
 
@@ -941,6 +944,16 @@ async def post_key_event(
 # РІвЂќР‚РІвЂќР‚ WebSocket Endpoint РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚РІвЂќР‚
 
 
+@asynccontextmanager
+async def _video_subscriptions(sn: str):
+    async with AsyncExitStack() as cleanup:
+        presence = await presence_registry.subscribe(sn)
+        cleanup.push_async_callback(presence_registry.unsubscribe, sn, presence)
+        stream = await presence_registry.subscribe_stream(sn)
+        cleanup.push_async_callback(presence_registry.unsubscribe_stream, sn, stream)
+        yield presence, stream
+
+
 @router.websocket("/ws/watch/{sn}")
 async def remote_input_watch_ws(websocket: WebSocket, sn: str) -> None:
     """Internal, read-only invalidation feed for one tenant-scoped device.
@@ -964,8 +977,11 @@ async def remote_input_watch_ws(websocket: WebSocket, sn: str) -> None:
         await websocket.close(code=4403)
         return
 
-    presence_queue = await presence_registry.subscribe(sn)
-    stream_queue = await presence_registry.subscribe_stream(sn)
+    async with _video_subscriptions(sn) as (presence_queue, stream_queue):
+        await _watch(websocket, sn, org_id, presence_queue, stream_queue)
+
+
+async def _watch(websocket, sn, org_id, presence_queue, stream_queue):
     try:
         try:
             async with db_helper.session_factory() as session:
@@ -1046,7 +1062,7 @@ async def remote_input_watch_ws(websocket: WebSocket, sn: str) -> None:
                                     "timestamp": (
                                         event.timestamp if kind == "stream" else None
                                     )
-                                    or datetime.now(timezone.utc).isoformat(),
+                                    or datetime.now(UTC).isoformat(),
                                 }
                             ),
                             timeout=5,
@@ -1060,9 +1076,6 @@ async def remote_input_watch_ws(websocket: WebSocket, sn: str) -> None:
                         await task
     except WebSocketDisconnect, TimeoutError:
         pass
-    finally:
-        await presence_registry.unsubscribe_stream(sn, stream_queue)
-        await presence_registry.unsubscribe(sn, presence_queue)
 
 
 @router.websocket("/ws/lease/{lease_id}")
@@ -1091,14 +1104,13 @@ async def remote_input_ws(
     is_su = is_request_superuser(websocket)
 
     # 3. Caller Role & Scope Verification
-    if not is_su:
-        if caller_role in ("viewer", "4") and lease.scope != "view":
-            log.warning(
-                "Rejecting remote input WS: viewer role not allowed for scope %s",
-                lease.scope,
-            )
-            await websocket.close(code=4403)
-            return
+    if not is_su and caller_role in ("viewer", "4") and lease.scope != "view":
+        log.warning(
+            "Rejecting remote input WS: viewer role not allowed for scope %s",
+            lease.scope,
+        )
+        await websocket.close(code=4403)
+        return
 
     # 4. Tenant & User Verification
     raw_org = (
@@ -1149,30 +1161,55 @@ async def remote_input_ws(
         await websocket.close(code=4409)
         return
 
-    await websocket.accept()
+    async with AsyncExitStack() as cleanup:
+        cleanup.push_async_callback(lease_registry.mark_ws_disconnected, lease_id)
+        revoked = await lease_registry.subscribe_revocation(lease_id)
+        if revoked is None:
+            await websocket.close(code=4404)
+            return
+        cleanup.push_async_callback(
+            lease_registry.unsubscribe_revocation, lease_id, revoked
+        )
+        presence, stream = await cleanup.enter_async_context(
+            _video_subscriptions(lease.sn)
+        )
+        await websocket.accept()
+        try:
+            await _serve_input(websocket, lease, revoked, presence, stream)
+        finally:
+            with suppress(WebSocketDisconnect, RuntimeError, OSError):
+                await websocket.close()
 
-    # Outgoing message queue for thread-safe websocket.send_json
-    outgoing_queue: asyncio.Queue[dict | None] = asyncio.Queue()
+
+def _ws_code(exc: HTTPException) -> str:
+    if exc.status_code == 429:
+        return "rate_limited"
+    return exc.detail if isinstance(exc.detail, str) else "error"
+
+
+async def _serve_input(
+    websocket, lease, revocation_queue, presence_queue, stream_queue
+) -> None:
+    lease_id = lease.lease_id
+    outgoing_queue: asyncio.Queue[dict | None] = asyncio.Queue(maxsize=100)
     move_queue: asyncio.Queue[WsPointerMove] = asyncio.Queue(maxsize=1)
-
-    presence_queue = await presence_registry.subscribe(lease.sn)
-    stream_queue = await presence_registry.subscribe_stream(lease.sn)
-    revocation_queue = await lease_registry.subscribe_revocation(lease_id)
 
     async def sender_worker() -> None:
         while True:
             item = await outgoing_queue.get()
-            if item is None:
-                outgoing_queue.task_done()
-                break
             try:
-                await websocket.send_json(item)
-            except Exception as exc:
-                log.debug("Sender worker failed to send WS message: %s", exc)
-                outgoing_queue.task_done()
+                if item is None:
+                    break
+                async with asyncio.timeout(5):
+                    await websocket.send_json(item)
+            except TimeoutError, WebSocketDisconnect, RuntimeError, OSError:
+                log.debug("Remote input sender disconnected")
                 break
             finally:
                 outgoing_queue.task_done()
+        outgoing_queue.shutdown(immediate=True)
+        with suppress(WebSocketDisconnect, RuntimeError, OSError):
+            await websocket.close()
 
     async def pointer_move_worker() -> None:
         while True:
@@ -1192,19 +1229,15 @@ async def remote_input_ws(
                     skip_rate_limit=False,
                 )
             except HTTPException as exc:
-                code_str = (
-                    "rate_limited"
-                    if exc.status_code == 429
-                    else str(exc.detail) if isinstance(exc.detail, str) else "error"
-                )
+                code_str = _ws_code(exc)
                 await outgoing_queue.put(
                     WsError(
                         code=code_str,
                         message=str(exc.detail),
                     ).model_dump(mode="json")
                 )
-            except Exception as exc:
-                log.warning("Pointer move worker error: %s", exc)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Pointer move worker error: %s", type(exc).__name__)
             finally:
                 move_queue.task_done()
 
@@ -1244,12 +1277,6 @@ async def remote_input_ws(
         finally:
             revocation_queue.task_done()
 
-    sender_task = asyncio.create_task(sender_worker())
-    move_task = asyncio.create_task(pointer_move_worker())
-    presence_task = asyncio.create_task(presence_worker())
-    stream_task = asyncio.create_task(stream_worker())
-    revocation_task = asyncio.create_task(revocation_worker())
-
     # Send WsHello initial message
     hello = WsHello(
         lease_id=lease.lease_id,
@@ -1276,6 +1303,16 @@ async def remote_input_ws(
     )
     await outgoing_queue.put(pres_msg.model_dump(mode="json"))
 
+    tasks = [
+        asyncio.create_task(fn())
+        for fn in (
+            sender_worker,
+            pointer_move_worker,
+            presence_worker,
+            stream_worker,
+            revocation_worker,
+        )
+    ]
     try:
         while True:
             raw_text = await websocket.receive_text()
@@ -1417,11 +1454,7 @@ async def remote_input_ws(
                     )
                     await outgoing_queue.put(ws_res.model_dump(mode="json"))
                 except HTTPException as exc:
-                    code_str = (
-                        "rate_limited"
-                        if exc.status_code == 429
-                        else str(exc.detail) if isinstance(exc.detail, str) else "error"
-                    )
+                    code_str = _ws_code(exc)
                     await outgoing_queue.put(
                         WsError(
                             code=code_str,
@@ -1524,11 +1557,7 @@ async def remote_input_ws(
                     )
                     await outgoing_queue.put(ws_sc_res.model_dump(mode="json"))
                 except HTTPException as exc:
-                    code_str = (
-                        "rate_limited"
-                        if exc.status_code == 429
-                        else str(exc.detail) if isinstance(exc.detail, str) else "error"
-                    )
+                    code_str = _ws_code(exc)
                     await outgoing_queue.put(
                         WsError(
                             code=code_str,
@@ -1597,11 +1626,7 @@ async def remote_input_ws(
                     )
                     await outgoing_queue.put(ws_k_res.model_dump(mode="json"))
                 except HTTPException as exc:
-                    code_str = (
-                        "rate_limited"
-                        if exc.status_code == 429
-                        else str(exc.detail) if isinstance(exc.detail, str) else "error"
-                    )
+                    code_str = _ws_code(exc)
                     await outgoing_queue.put(
                         WsError(
                             code=code_str,
@@ -1639,35 +1664,23 @@ async def remote_input_ws(
                 )
                 break
 
-    except WebSocketDisconnect:
+    except WebSocketDisconnect, asyncio.QueueShutDown:
         log.info("Remote input WS disconnected: lease_id=%s", lease_id)
-    except Exception as exc:
-        log.warning("Remote input WS error for lease_id=%s: %s", lease_id, exc)
+    except Exception as exc:  # noqa: BLE001 - close the session on any handler failure
+        log.warning(
+            "Remote input WS error for lease_id=%s: %s", lease_id, type(exc).__name__
+        )
     finally:
-        # Give pending outgoing messages a moment to dispatch
+        for task in tasks[1:]:
+            task.cancel()
         try:
-            await asyncio.sleep(0.01)
-        except Exception:
-            pass
-
-        for t in (
-            sender_task,
-            move_task,
-            presence_task,
-            stream_task,
-            revocation_task,
-        ):
-            t.cancel()
-
-        await presence_registry.unsubscribe_stream(lease.sn, stream_queue)
-        await presence_registry.unsubscribe(lease.sn, presence_queue)
-        await lease_registry.unsubscribe_revocation(lease_id, revocation_queue)
-        await lease_registry.mark_ws_disconnected(lease_id)
-
-        try:
-            await websocket.close()
-        except Exception:
-            pass
+            async with asyncio.timeout(0.25):
+                await outgoing_queue.join()
+        except TimeoutError:
+            log.debug("Outgoing WebSocket drain timed out")
+        finally:
+            tasks[0].cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 # Camera monotonic admission is negotiated independently of camera media1.0.0.
@@ -1711,11 +1724,11 @@ class CameraRuntimePrepare(BaseModel):
     physical_camera_mac: str = Field(pattern=r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
 
 
-async def runtime_camera_view(sn, org_id, session, request=None):
+async def runtime_camera_view(sn, org_id, session, request: Request):
     device_id = await DeviceRepo.get_device_id(session, sn=sn, org_id=org_id)
     if device_id is None:
         raise HTTPException(403, "device not available for organization")
-    native = request is not None and request.headers.get("X-L4-Camera-Contract") in (
+    native = request.headers.get("X-L4-Camera-Contract") in (
         MEDIA11,
         MEDIA12,
         MEDIA13,
@@ -1749,6 +1762,23 @@ async def runtime_camera_view(sn, org_id, session, request=None):
     return view
 
 
+def _configuration(view, request, descriptor, mac) -> dict:
+    from core.camera.runtime_admission import configuration
+
+    options = {}
+    if request.headers.get("X-L4-Camera-Contract") in (
+        MEDIA11,
+        MEDIA12,
+        MEDIA13,
+        MEDIA14,
+    ):
+        options = {
+            "observation": view.camera_observation,
+            "selection": selected_headers(request.headers),
+        }
+    return configuration(view.camera, descriptor, mac, **options)
+
+
 @router.post("/devices/{sn}/camera/admission/prepare")
 async def prepare_camera_admission(
     sn: str,
@@ -1760,25 +1790,16 @@ async def prepare_camera_admission(
 ) -> dict:
     require_camera_runtime_headers(request)
     from core.camera.runtime import camera_runtime
-    from core.camera.runtime_admission import configuration
 
     view = await runtime_camera_view(sn, org_id, session, request)
     try:
-        configured = configuration(
-            view.camera,
-            body.descriptor,
-            body.physical_camera_mac,
-            **(
-                {
-                    "observation": view.camera_observation,
-                    "selection": selected_headers(request.headers),
-                }
-                if request.headers.get("X-L4-Camera-Contract")
-                in (MEDIA11, MEDIA12, MEDIA13, MEDIA14)
-                else {}
-            ),
+        configured = _configuration(
+            view, request, body.descriptor, body.physical_camera_mac
         )
-        return await camera_runtime.submit(sn, "configure", configured)
+        result = await camera_runtime.submit(sn, "configure", configured)
+        if not isinstance(result, dict):
+            raise HTTPException(409, "camera_configuration_invalid")
+        return result
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
 
@@ -1792,27 +1813,19 @@ async def fresh_camera_readiness(
     request: Request,
 ) -> dict:
     require_camera_runtime_headers(request)
+    from core.camera import changes
     from core.camera.runtime import camera_runtime
-    from core.camera.runtime_admission import configuration
 
     view = await runtime_camera_view(sn, org_id, session, request)
     try:
         configured = (await camera_runtime.store.get(sn))["configured"]
         if (
             not configured
-            or configuration(
-                view.camera,
+            or _configuration(
+                view,
+                request,
                 configured["descriptor"],
                 configured["binding"]["physical_camera_mac"],
-                **(
-                    {
-                        "observation": view.camera_observation,
-                        "selection": selected_headers(request.headers),
-                    }
-                    if request.headers.get("X-L4-Camera-Contract")
-                    in (MEDIA11, MEDIA12, MEDIA13, MEDIA14)
-                    else {}
-                ),
             )
             != configured
         ):
@@ -1822,14 +1835,19 @@ async def fresh_camera_readiness(
         # from different workers or restart the caller budget after submit.
         deadline = camera_runtime.monotonic() + 5000
         query = await camera_runtime.submit(sn, "readiness", {"sn": sn}, timeout=5)
+        if not isinstance(query, dict):
+            raise HTTPException(409, "camera_readiness_retired")
         while camera_runtime.monotonic() < deadline:
+            event = changes.subscribe(sn)
             state = await camera_runtime.store.get(sn)
+            if camera_runtime.monotonic() >= deadline:
+                break
             ready = state["ready"]
             if not ready or ready["query"] != query:
                 raise ValueError("camera_readiness_retired")
             if ready["accepted"] and not ready["consumed"]:
                 return query
-            await asyncio.sleep(0.025)
+            await changes.wait(event, deadline - camera_runtime.monotonic())
         raise HTTPException(504, "camera_readiness_timeout")
     except TimeoutError:
         raise HTTPException(504, "camera_readiness_timeout") from None

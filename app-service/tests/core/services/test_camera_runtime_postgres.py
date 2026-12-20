@@ -3,15 +3,16 @@
 import asyncio
 import copy
 import os
+from typing import cast
 from uuid import uuid4
 
 import pytest
-from core.camera.runtime_state import initial_state
 from core.camera.authority_state import load_state
+from core.camera.runtime_state import initial_state
 from core.camera.runtime_store import AuthorityStore
-from core.models.camera_authority import CameraAuthority
+from core.models.camera_authority import CameraAuthority, CameraHistory
 from core.models.devices import Device
-from sqlalchemy import insert
+from sqlalchemy import Table, insert
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.schema import CreateSchema, DropSchema
 
@@ -43,10 +44,9 @@ async def test_postgres_fence_serialization_rollback_and_missing_state():
     try:
         async with engine.begin() as connection:
             await connection.execute(CreateSchema(schema))
-            await connection.run_sync(lambda conn: Device.__table__.create(conn))
-            await connection.run_sync(
-                lambda conn: CameraAuthority.__table__.create(conn)
-            )
+            await connection.run_sync(cast(Table, Device.__table__).create)
+            await connection.run_sync(cast(Table, CameraAuthority.__table__).create)
+            await connection.run_sync(cast(Table, CameraHistory.__table__).create)
             await connection.execute(insert(Device).values(device_id=1, sn="fixture"))
             await connection.execute(
                 insert(CameraAuthority).values(sn="fixture", state=legacy)
@@ -107,6 +107,7 @@ async def test_real_migration_seeds_and_only_new_device_insert_creates_authority
         )
     )
     spec = importlib.util.spec_from_file_location("camera_migration", path)
+    assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     try:
@@ -115,7 +116,7 @@ async def test_real_migration_seeds_and_only_new_device_insert_creates_authority
             await connection.execute(
                 text('SET LOCAL search_path = "' + schema + '", public')
             )
-            await connection.run_sync(lambda conn: Device.__table__.create(conn))
+            await connection.run_sync(cast(Table, Device.__table__).create)
             await connection.execute(insert(Device).values(device_id=1, sn="original"))
 
             def upgrade(conn):
@@ -125,6 +126,19 @@ async def test_real_migration_seeds_and_only_new_device_insert_creates_authority
                 module.upgrade()
 
             await connection.run_sync(upgrade)
+            history_path = next(path.parent.glob("*0015_camera_history.py"))
+            history_spec = importlib.util.spec_from_file_location(
+                "camera_history", history_path
+            )
+            assert history_spec and history_spec.loader
+            module = importlib.util.module_from_spec(history_spec)
+            history_spec.loader.exec_module(module)
+            await connection.run_sync(upgrade)
+            assert (
+                await connection.scalar(text("select count(*) from tb_camera_history"))
+                == 0
+            )
+
             state = (
                 await connection.execute(
                     select(CameraAuthority.state).where(
@@ -227,10 +241,9 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
     try:
         async with engine.begin() as connection:
             await connection.execute(CreateSchema(schema))
-            await connection.run_sync(lambda conn: Device.__table__.create(conn))
-            await connection.run_sync(
-                lambda conn: CameraAuthority.__table__.create(conn)
-            )
+            await connection.run_sync(cast(Table, Device.__table__).create)
+            await connection.run_sync(cast(Table, CameraAuthority.__table__).create)
+            await connection.run_sync(cast(Table, CameraHistory.__table__).create)
             await connection.execute(insert(Device).values(device_id=1, sn=sn))
             await connection.execute(
                 insert(CameraAuthority).values(sn=sn, state=initial_state())
@@ -252,6 +265,7 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
                 "descriptor_sha256": digest(d),
             },
         }
+        fixture = None
         if native04:
             if native04 == "nominal05":
                 from .test_camera_cadence03 import configured, fixture
@@ -272,7 +286,7 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
                 "admission_high_water": 41,
                 "supported_ctl": [ADMISSION],
             }
-            if native04:
+            if fixture is not None:
                 h = {
                     **fixture("hello"),
                     "sn": sn,
@@ -290,6 +304,7 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
 
         old_proof = await enroll(runtime)
         q = await runtime.submit(sn, "readiness", {"sn": sn})
+        assert isinstance(q, dict)
         result = {
             k: v for k, v in q.items() if k not in ("issued_at_ms", "expires_at_ms")
         }
@@ -307,8 +322,59 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
                 "readiness_nonce": q["readiness_nonce"],
             },
         )
+        assert isinstance(command, dict)
         assert command["admission_seq"] == 42
         await runtime.submit(sn, "release", {"command_id": command["command_id"]})
+        # Reconstruct a legacy row with an unacknowledged command. Its first
+        # mutating transaction must preserve the identity and all result IDs.
+        from core.camera.runtime_inbox import remember
+        from sqlalchemy import delete, select
+
+        async with sessions() as session, session.begin():
+            compact = await session.scalar(select(CameraAuthority.state))
+            assert (
+                compact
+                and compact["version"] == 3
+                and "commands" not in compact
+                and "results" not in compact
+            )
+            legacy = {**compact, "version": 2, "commands": {}, "results": {}}
+            for record in await session.scalars(select(CameraHistory)):
+                legacy[record.kind][record.key] = record.payload
+            await session.execute(delete(CameraHistory))
+            await session.execute(update(CameraAuthority).values(state=legacy))
+        with pytest.raises(RuntimeError, match="cancel transfer"):
+            async with store.locked(sn):
+                raise RuntimeError("cancel transfer")
+        assert await store.get(sn) == legacy
+        async with store.locked(sn):
+            pass
+        key = command["command_id"]
+        assert await store.poll(sn, key, ack=True) is None
+        ack = {
+            k: command[k]
+            for k in ("sn", "command_id", "lease_id", "stream_instance_id")
+        }
+        ack["result"] = "started"
+        assert await runtime.accept_ack(sn, ack)
+        assert await runtime.accept_ack(sn, ack)
+        assert not await runtime.accept_ack(sn, {**ack, "lease_id": str(uuid4())})
+        received = await store.poll(sn, key, ack=True)
+        assert received and received["commands"][key]["ack"] == ack
+        async with store.locked(sn) as (row, _):
+            for _ in range(65):
+                job = str(uuid4())
+                row.state["results"][job] = {"value": True}
+                remember(row.state, "result", job)
+        async with sessions() as session:
+            assert (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(CameraHistory)
+                    .where(CameraHistory.kind == "results")
+                )
+                == 64
+            )
         before = await store.get(sn)
         if native04 == "nominal05":
             from .camera_worker_recycle import assert_web_recycles_while_issuer_survives
@@ -338,6 +404,7 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
         await enroll(successor)
         assert sent[-1]["admission_floor"] == 42
         new = await successor.submit(sn, "readiness", {"sn": sn})
+        assert isinstance(new, dict)
         assert new["admission_seq"] == 43
     finally:
         async with engine.begin() as connection:

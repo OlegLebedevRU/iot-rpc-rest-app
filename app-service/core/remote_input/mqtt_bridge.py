@@ -128,49 +128,40 @@ def _extract_malformed_ctl_diagnostics(
 
 
 def decode_ctl_payload(payload: bytes | str | dict[str, Any]) -> DecodedCtlMessage:
-    # Select a version before the strict v1 discriminator; never ignore v2 extras.
-    raw = load_object(payload, settings.remote_input.max_inbound_payload_bytes)
-    if raw.get("v") == 2:
-        raw = load_object(payload)
-        kind = raw.get("type")
+    return _decode(_object(payload), payload)
+
+
+def _object(payload: bytes | str | dict[str, Any]) -> dict[str, Any]:
+    # Size is measured on the original wire, even for whitespace or duplicate keys.
+    wire = json.dumps(payload) if isinstance(payload, dict) else payload
+    data = wire.encode("utf-8") if isinstance(wire, str) else wire
+    raw = load_object(data, settings.remote_input.max_inbound_payload_bytes)
+    if raw.get("v") == 2 and len(data) > 32768:
+        raise ValueError("CTL v2 exceeds 32768 bytes")
+    return raw
+
+
+def _decode(
+    raw: dict[str, Any], payload: bytes | str | dict[str, Any]
+) -> DecodedCtlMessage:
+    if raw.get("v") != 2:
+        if isinstance(payload, dict):
+            return CtlInboundAdapter.validate_python(payload)
+        return CtlInboundAdapter.validate_json(payload)
+    kind = raw.get("type")
+    if kind == "ack":
         model = (
             video_wire.CapabilitiesAck
-            if kind == "ack" and raw.get("result") == "inventory"
-            else (
-                video_wire.StartAck
-                if kind == "ack"
-                else (
-                    video_wire.Ready
-                    if kind == "stream_event" and raw.get("state") == "running"
-                    else (
-                        video_wire.Error
-                        if kind == "stream_event"
-                        else video_wire.Nack
-                        if kind == "nack"
-                        else None
-                    )
-                )
-            )
+            if raw.get("result") == "inventory"
+            else video_wire.StartAck
         )
-        if model is None:
-            raise ValueError("unsupported CTL v2 envelope")
-        return model.model_validate(raw)
-    if isinstance(payload, bytes):
-        if len(payload) > settings.remote_input.max_inbound_payload_bytes:
-            raise ValueError(
-                f"Payload size {len(payload)} bytes exceeds limit {settings.remote_input.max_inbound_payload_bytes}"
-            )
-        return CtlInboundAdapter.validate_json(payload)
-    elif isinstance(payload, str):
-        payload_bytes = payload.encode("utf-8")
-        if len(payload_bytes) > settings.remote_input.max_inbound_payload_bytes:
-            raise ValueError(
-                f"Payload size {len(payload_bytes)} bytes exceeds limit {settings.remote_input.max_inbound_payload_bytes}"
-            )
-        return CtlInboundAdapter.validate_json(payload_bytes)
-    elif isinstance(payload, dict):
-        return CtlInboundAdapter.validate_python(payload)
-    raise TypeError(f"Unsupported payload type {type(payload)}")
+    elif kind == "stream_event":
+        model = video_wire.Ready if raw.get("state") == "running" else video_wire.Error
+    elif kind == "nack":
+        model = video_wire.Nack
+    else:
+        raise ValueError("unsupported CTL v2 envelope")
+    return model.model_validate(raw)
 
 
 async def handle_device_ctl_message(
@@ -189,7 +180,7 @@ async def handle_device_ctl_message(
             return False
 
         try:
-            raw = load_object(payload, settings.remote_input.max_inbound_payload_bytes)
+            raw = _object(payload)
             if raw.get("type") == "stream_quality_report":
                 if raw.get("quality_revision") is not None:
                     from core.camera.quality import camera_quality
@@ -215,7 +206,7 @@ async def handle_device_ctl_message(
 
                 message = decode(payload, sn, correlation_id)
                 return bool(await camera_runtime.submit(sn, "incoming", message))
-            envelope = decode_ctl_payload(payload)
+            envelope = _decode(raw, payload)
         except (ValueError, TypeError, RecursionError) as exc:
             diag = _extract_malformed_ctl_diagnostics(payload)
             log.warning(
@@ -458,12 +449,15 @@ async def handle_device_ctl_message(
                         or active_lease.stream_instance_id
                         == envelope.stream_instance_id
                     ):
+                        previous = active_lease.stream_instance_id
                         active_lease.stream_state = "stopped"
                         active_lease.stream_instance_id = None
                         active_lease.stream_mode = None
                         active_lease.selected_desktop_id = None
                         active_lease.selected_session_id = None
                         active_lease.selected_camera_id = None
+                        if not await l_registry.save_stream(active_lease, previous):
+                            return False
                         log.info(
                             "Cleared lease stream state on %s event: sn=%s lease_id=%s stream_instance_id=%s reason=%s",
                             envelope.state,
@@ -487,8 +481,10 @@ async def handle_device_ctl_message(
                     and active_lease.stream_instance_id == envelope.stream_instance_id
                 ):
                     active_lease.stream_state = "running"
-                    if envelope.stream_instance_id is not None:
-                        active_lease.stream_instance_id = envelope.stream_instance_id
+                    if not await l_registry.save_stream(
+                        active_lease, envelope.stream_instance_id
+                    ):
+                        return False
             active = await l_registry.get_active_by_sn(sn)
             if (
                 active

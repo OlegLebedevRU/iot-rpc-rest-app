@@ -1,17 +1,93 @@
-"""PostgreSQL row-lock serialization; missing durable state never self-heals."""
+"""Camera state and bounded receipts commit under a single PostgreSQL row lock."""
 
 from __future__ import annotations
 
+import copy
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import cast
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.camera.authority_state import load_state
-from core.models.camera_authority import CameraAuthority
+from core.models.camera_authority import CameraAuthority, CameraHistory
 from core.models.db_helper import db_helper
+
+HISTORY = {"commands": "command_order", "results": "result_order"}
+
+
+def project(raw: dict) -> dict:
+    """v3 keeps ordered references only. Legacy documents must pass full validation."""
+    if not isinstance(raw, dict) or raw.get("version") != 3:
+        return load_state(raw, detached=True)
+    if type(raw["version"]) is not int or HISTORY.keys() & raw.keys():
+        raise ValueError("camera_authority_corrupt")
+    return load_state(
+        {**raw, "version": 2, "commands": {}, "results": {}},
+        detached=True,
+        projected=True,
+    )
+
+
+async def hydrate(session: AsyncSession, sn: str, state: dict) -> None:
+    """Only ACK and outbound ownership checks need previous command bodies."""
+    ids = {
+        j["value"].get("command_id")
+        for j in state["jobs"][:16]
+        if j["action"] == "ack" and isinstance(j["value"].get("command_id"), str)
+    }
+    ids.update(e["message"].get("command_id") for e in state["outbox"])
+    ids.intersection_update(state["command_order"])
+    if ids:
+        records = await session.execute(
+            select(CameraHistory.key, CameraHistory.payload).where(
+                CameraHistory.sn == sn,
+                CameraHistory.kind == "commands",
+                CameraHistory.key.in_(ids),
+            )
+        )
+        state["commands"] = {k: v for k, v in records}
+        if state["commands"].keys() != ids:
+            raise ValueError("camera_history_missing")
+
+
+async def persist(
+    session: AsyncSession, sn: str, original: dict, state: dict, legacy: bool
+) -> dict:
+    rows = []
+    for kind, order in HISTORY.items():
+        old = set(original[order]) if not legacy else set()
+        current = set(state[order])
+        missing = current - old - state[kind].keys()
+        if missing:
+            raise ValueError("camera_history_missing")
+        if retired := old - current:
+            await session.execute(
+                delete(CameraHistory).where(
+                    CameraHistory.sn == sn,
+                    CameraHistory.kind == kind,
+                    CameraHistory.key.in_(retired),
+                )
+            )
+        for key, payload in state[kind].items():
+            if legacy or original[kind].get(key) != payload:
+                rows.append({"sn": sn, "kind": kind, "key": key, "payload": payload})
+    if rows:
+        stmt = insert(CameraHistory).values(rows)
+        await session.execute(
+            stmt.on_conflict_do_update(
+                index_elements=[
+                    CameraHistory.sn,
+                    CameraHistory.kind,
+                    CameraHistory.key,
+                ],
+                set_={"payload": stmt.excluded.payload},
+            )
+        )
+    return {**{k: v for k, v in state.items() if k not in HISTORY}, "version": 3}
 
 
 class AuthorityStore:
@@ -28,40 +104,63 @@ class AuthorityStore:
             )
             if row is None:
                 raise ValueError("camera_authority_not_provisioned")
+            raw = row.state
+            original = project(raw)
+            legacy = raw["version"] != 3
+            if not legacy:
+                await hydrate(session, sn, original)
+            if original["commands"] and not legacy:
+                load_state(original, detached=True, projected=True)
+            row.state = copy.deepcopy(original)
             now = cast(datetime, await session.scalar(select(func.clock_timestamp())))
-            original = row.state
-            row.state = load_state(original)
             yield row, now
-            # JSONB is assigned a new object so nested edits are always persisted.
-            if row.state != original:
-                row.state = load_state(row.state, detached=True)
+            if legacy or row.state != original:
+                load_state(row.state, detached=True, projected=not legacy)
+                row.state = await persist(session, sn, original, row.state, legacy)
+            else:
+                row.state = raw
 
     async def get(self, sn: str) -> dict:
+        """Live snapshot with ID indexes. Use poll to retrieve a receipt."""
         async with self.sessions() as session:
             state = await session.scalar(
                 select(CameraAuthority.state).where(CameraAuthority.sn == sn)
             )
             if state is None:
                 raise ValueError("camera_authority_not_provisioned")
-            return load_state(state, detached=True)
+            return project(state)
 
     async def poll(self, sn: str, key: str, *, ack: bool) -> dict | None:
-        """Return no payload while pending. Revalidate the full row before use."""
-        state = CameraAuthority.state
-        if ack:
-            receipt = state["commands"][key]
-            # A missing receipt is retirement, not a pending ACK.
-            pending = receipt.is_not(None) & receipt["ack"].astext.is_(None)
-        else:
-            pending = state["results"][key].is_(None)
-        query = select(case((pending, None), else_=state)).where(
-            CameraAuthority.sn == sn
+        """Read authority and one receipt from the same MVCC snapshot."""
+        kind = "commands" if ack else "results"
+        query = (
+            select(CameraAuthority.state, CameraHistory.payload)
+            .outerjoin(
+                CameraHistory,
+                and_(
+                    CameraHistory.sn == CameraAuthority.sn,
+                    CameraHistory.kind == kind,
+                    CameraHistory.key == key,
+                ),
+            )
+            .where(CameraAuthority.sn == sn)
         )
         async with self.sessions() as session:
             row = (await session.execute(query)).one_or_none()
             if row is None:
                 raise ValueError("camera_authority_not_provisioned")
-            return None if row[0] is None else load_state(row[0], detached=True)
+            raw, payload = row
+            state = project(raw)
+            if raw["version"] == 3:
+                if (key in state[HISTORY[kind]]) != (payload is not None):
+                    raise ValueError("camera_history_missing")
+                if payload is not None:
+                    state[kind][key] = payload
+                    load_state(state, detached=True, projected=True)
+            receipt = state[kind].get(key)
+            if ack:
+                return state if receipt is None or receipt.get("ack") else None
+            return state if receipt is not None else None
 
     async def candidates(self) -> list[str]:
         async with self.sessions() as session:

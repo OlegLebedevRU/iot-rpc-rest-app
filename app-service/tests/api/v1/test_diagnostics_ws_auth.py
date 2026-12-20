@@ -1,18 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import cast
 
 import pytest
+from api.internal_v1 import diagnostics as diagnostics_api
+from core.config import settings
+from core.remote_input.leases import lease_registry
 from fastapi import WebSocket
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette import status
 from starlette.datastructures import Headers, QueryParams
-
-from api.internal_v1 import diagnostics as diagnostics_api
-from core.config import settings
-from core.remote_input.leases import lease_registry
 
 
 class DummyWebSocket:
@@ -43,19 +42,10 @@ class DummyWebSocket:
         # If queue is empty in tests, disconnect
         try:
             return await asyncio.wait_for(self.receive_queue.get(), timeout=0.05)
-        except TimeoutError, asyncio.TimeoutError:
+        except TimeoutError:
             from fastapi import WebSocketDisconnect
 
             raise WebSocketDisconnect()
-
-
-@pytest.fixture(autouse=True)
-async def cleanup_leases():
-    yield
-    async with lease_registry._lock:
-        lease_registry._leases_by_id.clear()
-        lease_registry._active_by_sn.clear()
-        lease_registry._active_ws_leases.clear()
 
 
 @pytest.mark.asyncio
@@ -415,10 +405,11 @@ async def test_diagnostics_ws_disconnect_grace_and_revoke(
 
     assert websocket.accepted is True
     # WS disconnected -> lease marked disconnected
-    assert lease.ws_disconnected_at is not None
+    stored = await lease_registry.get(lease.lease_id)
+    assert stored and stored.ws_disconnected_at is not None
+    from core.config import settings
 
-    # Simulate grace period expired
-    lease.ws_disconnected_at = datetime.now(UTC) - timedelta(seconds=15)
+    monkeypatch.setattr(settings.remote_input, "ws_disconnect_grace_sec", 0)
     expired = await lease_registry.cleanup_expired()
     assert len(expired) == 1
     assert await lease_registry.get_active("SN_DIAG_DISC") is None

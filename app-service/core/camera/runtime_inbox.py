@@ -4,6 +4,14 @@ from datetime import datetime
 from uuid import uuid4
 
 
+def remember(state: dict, kind: str, key: str) -> None:
+    """Evict the payload if loaded. The store trims durable rows at commit."""
+    order = state[kind + "_order"]
+    order.append(key)
+    if len(order) > 64:
+        state[kind + "s"].pop(order.pop(0), None)
+
+
 def enqueue(state, action, value, now, until):
     jobs = state["jobs"]
     retained = []
@@ -37,12 +45,10 @@ def enqueue(state, action, value, now, until):
                 error = "camera_job_superseded"
         if error:
             state["results"][job["id"]] = {"error": error}
-            state["result_order"].append(job["id"])
+            remember(state, "result", job["id"])
         else:
             retained.append(job)
     state["jobs"] = retained
-    while len(state["result_order"]) > 64:
-        del state["results"][state["result_order"].pop(0)]
     if duplicate:
         return duplicate
     if len(retained) >= 64:

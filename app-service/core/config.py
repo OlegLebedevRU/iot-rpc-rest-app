@@ -34,19 +34,11 @@ class RunConfig(BaseModel):
 
 
 class GunicornConfig(BaseModel):
-    """
-        Рекомендуется:
-        2 * CPU_CORES + 1
-        workers = int(os.getenv("WEB_CONCURRENCY", (os.cpu_count() or 1) * 2 + 1))
-        2. Worker timeout
-     он задаётся из настроек — хорошо. Рекомендуемое значение: 30–120 секунд.
-    Для production — не менее 30, чтобы избежать обрывов при высокой нагрузке.
-    """
+    """A single HTTP owner handles local callbacks. The coordinator is separate."""
 
     host: str = "0.0.0.0"
     port: int = 8000
-    workers: int = int(os.getenv("WEB_CONCURRENCY", (os.cpu_count() or 1) * 2 + 1))
-    # workers: int = 1
+    workers: int = int(os.getenv("WEB_CONCURRENCY", "1"))
     timeout: int = 60
 
 
@@ -383,7 +375,7 @@ def parse_api_keys(raw: str) -> dict[str, int]:
             org_id = int(org_id_str)
             keys_map[api_key] = org_id
         except ValueError:
-            logging.warning(f"Invalid API key format or org_id: '{item}' — skipped")
+            logging.getLogger(__name__).warning("Invalid API key format, entry skipped")
     return keys_map
 
 
@@ -551,7 +543,8 @@ class Settings(BaseSettings):
         return parse_api_keys(self.auth.api_keys_raw)
 
 
-settn = Settings()
+# BaseSettings resolves required nested fields from environment sources at startup.
+settn = Settings()  # pyright: ignore[reportCallIssue]
 
 
 def settn_get():
@@ -564,6 +557,4 @@ logging.basicConfig(
     level=logging.INFO,
     format=settings.logging.log_format,
     datefmt=settings.logging.date_format,
-    # filename="/var/log/app/broker.log",
-    filemode="w",
 )

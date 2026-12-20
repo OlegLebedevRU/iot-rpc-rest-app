@@ -42,6 +42,27 @@ class DatabaseHelper:
             expire_on_commit=False,
         )
 
+    def split_budget(self, coordinator: bool) -> None:
+        """Rebind the preloaded factory before first use, including captured references."""
+        cfg = settings.db
+        if cfg.pool_size < 2 or cfg.max_overflow < 0:
+            raise ValueError("app1 requires a finite DB budget for two roles")
+
+        def share(total: int) -> int:
+            reserve = (total + 2) // 3
+            return reserve if coordinator else total - reserve
+
+        self.engine = create_async_engine(
+            str(cfg.url),
+            hide_parameters=True,
+            echo=cfg.echo,
+            echo_pool=cfg.echo_pool,
+            pool_size=share(cfg.pool_size),
+            max_overflow=share(cfg.max_overflow),
+            pool_pre_ping=True,
+        )
+        self.session_factory.configure(bind=self.engine)
+
     async def dispose(self) -> None:
         await self.engine.dispose()
         log.info("Database engine disposed")
@@ -51,30 +72,10 @@ class DatabaseHelper:
             yield session
 
 
-""""
-InterfaceError
-Exception raised for errors related to the database interface rather than the database itself.
-
-This error is a DBAPI Error and originates from the database driver (DBAPI), not SQLAlchemy itself.
-
-The InterfaceError is sometimes raised by drivers when the database connection is dropped,
-or not being able to connect to the database. 
-For tips on how to deal with this, see the section Dealing with Disconnects.
-https://docs.sqlalchemy.org/en/20/core/pooling.html#dealing-with-disconnects
-"""
-
-db_h = DatabaseHelper(
+db_helper = DatabaseHelper(
     url=str(settings.db.url),
     echo=settings.db.echo,
     echo_pool=settings.db.echo_pool,
     pool_size=settings.db.pool_size,
     max_overflow=settings.db.max_overflow,
 )
-
-
-def db_init():
-    log.info("db init")
-    return db_h
-
-
-db_helper = db_init()

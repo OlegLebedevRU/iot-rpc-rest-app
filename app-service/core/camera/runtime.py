@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 from core import worker_wake
 from core.camera import changes
 from core.camera.contract import bounded_json
-from core.camera.runtime_inbox import enqueue
+from core.camera.runtime_inbox import enqueue, remember
 from core.camera.runtime_state import CameraMachine, increase
 from core.camera.runtime_store import AuthorityStore
 from core.camera.runtime_wire import CameraRuntimeCommand, digest
@@ -177,9 +177,7 @@ class CameraRuntime:
                     state["results"][job["id"]] = {"value": result}
                 except ValueError as exc:
                     state["results"][job["id"]] = {"error": str(exc)}
-                state["result_order"].append(job["id"])
-                while len(state["result_order"]) > 64:
-                    del state["results"][state["result_order"].pop(0)]
+                remember(state, "result", job["id"])
             # Previous transaction has durably committed every outbound payload.
             deadlines = [
                 state[k]["deadline"] for k in ("active", "ready", "pending") if state[k]
@@ -298,7 +296,7 @@ class CameraRuntime:
 
     async def accept_ack(self, sn: str, value: dict) -> bool:
         try:
-            if value["command_id"] not in (await self.store.get(sn))["commands"]:
+            if value["command_id"] not in (await self.store.get(sn))["command_order"]:
                 return False
             safe = {
                 k: value[k]

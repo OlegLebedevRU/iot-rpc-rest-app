@@ -22,12 +22,14 @@ from core.config import settings
 from core.redis_helper import redis_helper
 from core.remote_input import video_models as wire
 from core.remote_input.schemas import CtlStreamEvent, StreamState
+from core.signals import Signals, wait
 
 if TYPE_CHECKING:
     from core.remote_input.leases import Lease
 
 # A cached ready from a previous server process cannot authorize a publisher.
 SERVER_EPOCH = str(uuid4())
+_video = Signals()
 LIVE = ("starting", "running", "stopping")
 DESKTOP_COLD_START_MS = 35000
 IDENTITY = (
@@ -76,9 +78,14 @@ class VideoStore:
         return f"l4d:video:v2:{sn}"
 
     async def current_epoch(self) -> str:
-        await self.client.set("l4d:video:server-epoch", SERVER_EPOCH, nx=True)
-        # RedisHelper creates this connection with decode_responses=True.
-        return cast(str, await self.client.get("l4d:video:server-epoch"))
+        key = "l4d:video:server-epoch"
+        current = await self.client.get(key)
+        if current is None:
+            current = (
+                await self.client.set(key, SERVER_EPOCH, nx=True, get=True)
+                or SERVER_EPOCH
+            )
+        return cast(str, current)
 
     async def reset_server_epoch(self) -> None:
         # Worker startup invalidates old negotiation for all workers, while
@@ -151,7 +158,7 @@ class VideoStore:
                     deadline = state.get("start", {}).get("lease_expires_at_ms", 0)
                     ttl = max(300, int((deadline - now_ms()) / 1000) + 300)
                     reserve = claim and result.get("result") == "accepted"
-                    if reserve and any([await pipe.exists(k) for k in claim_keys]):
+                    if reserve and await pipe.exists(*claim_keys):
                         reject("conflict")
                     pipe.multi()
                     if reserve:
@@ -166,6 +173,7 @@ class VideoStore:
                             pipe.expire(f"{key}:{kind}:{value}", ttl)
                     pipe.set(key, encoded, ex=ttl)
                     await pipe.execute()
+                    _video.wake(sn)
                     return result
                 except WatchError:
                     continue
@@ -405,11 +413,12 @@ class VideoControl:
                 }
                 return True
 
+            event = _video.subscribe(lease.sn)
             if await self.store.change(lease.sn, reserve):
                 break
             if now_ms() >= deadline:
                 raise HTTPException(status_code=409, detail="stream_conflict")
-            await asyncio.sleep(0.05)
+            await wait(event, deadline - now_ms())
         try:
             yield
         finally:
@@ -584,10 +593,11 @@ class VideoControl:
                     if remaining > 0:
                         await send(sn, query, ttl_ms=remaining)
                     while now_ms() < query.expires_at_ms:
+                        event = _video.subscribe(sn)
                         doc = await self.store.get(sn)
                         if not doc.get("pending"):
                             break
-                        await asyncio.sleep(0.05)
+                        await wait(event, query.expires_at_ms - now_ms())
                 finally:
 
                     def expire(doc: dict[str, Any]) -> None:
@@ -603,6 +613,7 @@ class VideoControl:
             # reserve the selected display within this request's original budget.
             deadline = min(joined_query["expires_at_ms"], query.expires_at_ms)
             while now_ms() < deadline:
+                event = _video.subscribe(sn)
                 doc = await self.store.get(sn)
                 if (
                     doc.get("pending", {}).get("command_id")
@@ -611,7 +622,7 @@ class VideoControl:
                     or doc.get("server_epoch") != server_epoch
                 ):
                     break
-                await asyncio.sleep(0.05)
+                await wait(event, deadline - now_ms())
             if (
                 joined_query.get("source_id") == source_id
                 and joined_query.get("profile_id") == profile_id
@@ -901,6 +912,7 @@ class VideoControl:
                 timeout=max(0.001, (command.expires_at_ms - now_ms()) / 1000),
             )
             while now_ms() < command.expires_at_ms:
+                event = _video.subscribe(lease.sn)
                 current = (await self.store.get(lease.sn)).get("stream", {})
                 if (
                     current.get("start", {}).get("stream_instance_id")
@@ -920,7 +932,7 @@ class VideoControl:
                                     "V2 compensation STOP failed", exc_info=True
                                 )
                     return current
-                await asyncio.sleep(0.05)
+                await wait(event, command.expires_at_ms - now_ms())
             await self.terminate(service, state, "start_timeout", send)
             reject("producer_lost", 502)
         except HTTPException:

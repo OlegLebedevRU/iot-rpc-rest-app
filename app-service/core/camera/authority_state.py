@@ -113,7 +113,7 @@ def checked_configuration(raw: str) -> None:
         raise ValueError("configuration_digest")
 
 
-def load_state(value: dict, *, detached: bool = False) -> dict:
+def load_state(value: dict, *, detached: bool = False, projected: bool = False) -> dict:
     """Upgrade only a complete v1 record. Preserve every authority value verbatim."""
     try:
         bounded_json(value, 8 * 1024 * 1024, 20)
@@ -151,10 +151,14 @@ def load_state(value: dict, *, detached: bool = False) -> dict:
             if (
                 not isinstance(value[cache], dict)
                 or not isinstance(value[order], list)
-                or len(value[cache]) > 64
-                or len(value[order]) != len(value[cache])
-                or set(value[cache]) != set(value[order])
-                or any(not uuid4(k) for k in value[cache])
+                or len(value[order]) > 64
+                or len(value[order]) != len(set(value[order]))
+                or any(not uuid4(k) for k in value[order])
+                or not value[cache].keys() <= set(value[order])
+                or (
+                    (not projected or cache == "hellos")
+                    and len(value[order]) != len(value[cache])
+                )
             ):
                 raise ValueError("cache")
         if not isinstance(value["jobs"], list) or len(value["jobs"]) > 64:
@@ -234,7 +238,9 @@ def load_state(value: dict, *, detached: bool = False) -> dict:
                     )
                 ):
                     raise ValueError("completed_floor")
-        for receipt in value["commands"].values():
+        for key, receipt in value["commands"].items():
+            if receipt["message"].get("command_id") != key:
+                raise ValueError("command_reference")
             wire(receipt["message"])
         if not isinstance(value["outbox"], list) or len(value["outbox"]) > 64:
             raise ValueError("outbox")

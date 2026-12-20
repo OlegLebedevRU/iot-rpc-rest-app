@@ -16,6 +16,7 @@ from core.camera.native_contract import (
     SELECTED4,
     SELECTED5,
 )
+from core.camera.runtime_inbox import remember
 from core.camera.runtime_wire import (
     ADMISSION,
     MAX_COUNTER,
@@ -112,7 +113,7 @@ class CameraMachine:
                 if entry["message"].get("command_id") == value["command_id"]:
                     entry["held"] = False
                     return True
-            return value["command_id"] in self.s["commands"]
+            return value["command_id"] in self.s["command_order"]
         if action == "ack":
             receipt = self.s["commands"].get(value["command_id"])
             if receipt and receipt["message"]["type"] == "stream_quality_set":
@@ -246,15 +247,13 @@ class CameraMachine:
         for name in ("media_clock_id", "media_lease_expires_at"):
             if name in value:
                 self.s["commands"][command["command_id"]][name] = value[name]
-        self.s["command_order"].append(command["command_id"])
-        while len(self.s["command_order"]) > 64:
-            del self.s["commands"][self.s["command_order"].pop(0)]
+        remember(self.s, "command", command["command_id"])
         return self.emit(command, self.now + ttl, held=True)
 
     def quality(self, value: dict) -> dict:
         from core.camera.quality_contract import (
-            CameraQualitySet,
             REVISION,
+            CameraQualitySet,
             command_deadline,
         )
 
@@ -293,9 +292,7 @@ class CameraMachine:
                 if key in value
             },
         }
-        self.s["command_order"].append(command["command_id"])
-        while len(self.s["command_order"]) > 64:
-            del self.s["commands"][self.s["command_order"].pop(0)]
+        remember(self.s, "command", command["command_id"])
         return self.emit(command, self.now + expires - self.issued)
 
     def incoming(self, message: dict) -> bool:
@@ -370,9 +367,7 @@ class CameraMachine:
                 "deadline": self.now + 5000,
             }
             self.s["hellos"][message["enrollment_id"]] = True
-            self.s["hello_order"].append(message["enrollment_id"])
-            while len(self.s["hello_order"]) > 64:
-                del self.s["hellos"][self.s["hello_order"].pop(0)]
+            remember(self.s, "hello", message["enrollment_id"])
             self.emit(offer, self.now + 5000)
             return True
         if kind == "camera_enrollment_proof":
