@@ -356,6 +356,13 @@ async def test_desktop_v1_reconnect_and_stale_owner_cannot_revert_lease():
     assert current.stream_instance_id == lease.stream_instance_id
     assert await first.mark_ws_connected(lease.lease_id)
     assert not await first.mark_ws_connected(lease.lease_id)
+    assert not await second.mark_ws_connected(lease.lease_id)
+    await second.mark_ws_disconnected(lease.lease_id)
+    assert not await second.mark_ws_connected(lease.lease_id)
+    await first.mark_ws_disconnected(lease.lease_id)
+    assert await second.mark_ws_connected(lease.lease_id)
+    await second.mark_ws_disconnected(lease.lease_id)
+    assert await first.mark_ws_connected(lease.lease_id)
     await second._client.delete(key)
     await first.mark_ws_disconnected(lease.lease_id)
     assert not await first._client.exists(key)

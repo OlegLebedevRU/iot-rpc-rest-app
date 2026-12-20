@@ -79,8 +79,12 @@ async def get_remote_session_events_reconciliation(
     tenant_id: int | None = Query(None, description="Filter by tenant ID"),
     from_cursor: int | None = Query(None, ge=0, description="Start cursor (inclusive)"),
     to_cursor: int | None = Query(None, ge=0, description="End cursor (inclusive)"),
-    from_time: datetime | None = Query(None, description="Start time UTC"),  # noqa: B008 - FastAPI route default.
-    to_time: datetime | None = Query(None, description="End time UTC"),  # noqa: B008 - FastAPI route default.
+    from_time: datetime | None = Query(  # noqa: B008 - FastAPI route default.
+        None, description="Start time UTC"
+    ),
+    to_time: datetime | None = Query(  # noqa: B008 - FastAPI route default.
+        None, description="End time UTC"
+    ),
 ) -> RemoteSessionReconciliationResponse:
     return await remote_session_event_service.get_reconciliation_summary(
         session,
@@ -168,7 +172,9 @@ async def start_remote_session(
     session_id: str,
     session: Session_dep,
     _: Internal_Auth_dep,
-    body: RemoteSessionStart = RemoteSessionStart.model_validate({}),  # noqa: B008 - FastAPI route default.
+    body: RemoteSessionStart = RemoteSessionStart.model_validate(  # noqa: B008 - FastAPI route default.
+        {}
+    ),
 ) -> RemoteSessionResponse:
     try:
         rec = await remote_session_event_service.start_session(
@@ -229,7 +235,9 @@ async def stop_remote_session(
     session_id: str,
     session: Session_dep,
     _: Internal_Auth_dep,
-    body: RemoteSessionStop = RemoteSessionStop.model_validate({}),  # noqa: B008 - FastAPI route default.
+    body: RemoteSessionStop = RemoteSessionStop.model_validate(  # noqa: B008 - FastAPI route default.
+        {}
+    ),
 ) -> RemoteSessionResponse:
     try:
         rec = await remote_session_event_service.stop_session(session, session_id, body)
@@ -332,6 +340,7 @@ async def complete_console_command(
         payload=body.payload,
     )
     await session.commit()
+    await remote_session_event_service.command_committed(session_id)
     return {
         "status": "completed",
         "session_id": session_id,
@@ -359,6 +368,7 @@ async def timeout_console_command(
         payload=body.payload,
     )
     await session.commit()
+    await remote_session_event_service.command_committed(session_id)
     return {
         "status": "timed_out",
         "session_id": session_id,

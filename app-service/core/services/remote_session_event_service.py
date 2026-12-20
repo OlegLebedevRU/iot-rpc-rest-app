@@ -4,19 +4,22 @@ import asyncio
 import hashlib
 import inspect
 from collections.abc import Sequence
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import sqlalchemy as sa
+from redis.exceptions import RedisError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from core.logging_config import setup_module_logger
 from core.models.db_helper import db_helper
 from core.models.devices import Device, DeviceOrgBind
 from core.models.remote_sessions import RemoteSession, RemoteSessionEvent
+from core.redis_helper import redis_helper
 from core.schemas.remote_sessions import (
     RemoteSessionCreate,
     RemoteSessionEventFeedResponse,
@@ -29,6 +32,7 @@ from core.schemas.remote_sessions import (
     RemoteSessionType,
     validate_no_commercial_fields,
 )
+from core.signals import relay
 
 log = setup_module_logger(__name__, "remote_session_events.log")
 
@@ -132,17 +136,6 @@ class ConsoleCommandForbiddenError(Exception):
         }
 
 
-@dataclass
-class InFlightCommand:
-    command_id: str
-    session_id: str
-    started_at: datetime
-    correlation_id: str | None = None
-    done_event: asyncio.Event = field(default_factory=asyncio.Event)
-    exit_code: int | None = None
-    timed_out: bool = False
-
-
 class RemoteSessionEventService:
     """Service for managing durable remote session facts, event feed, and reconciliation."""
 
@@ -155,13 +148,10 @@ class RemoteSessionEventService:
 
     def __init__(self, stale_timeout_sec: float = 60.0) -> None:
         self.stale_timeout_sec = stale_timeout_sec
-        self._in_flight_commands: dict[str, InFlightCommand] = {}
-        self._sn_locks: dict[str, asyncio.Lock] = {}
+        self._sn_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     def _get_sn_lock(self, sn: str) -> asyncio.Lock:
-        if sn not in self._sn_locks:
-            self._sn_locks[sn] = asyncio.Lock()
-        return self._sn_locks[sn]
+        return self._sn_locks.setdefault(sn, asyncio.Lock())
 
     async def resolve_device_and_tenant(
         self,
@@ -1211,6 +1201,10 @@ class RemoteSessionEventService:
             log.info("Session %s already in terminal status %s", session_id, rec.status)
             return rec
 
+        can_have_command = rec.status in (
+            RemoteSessionLifecycleState.ACTIVE.value,
+            RemoteSessionLifecycleState.STOPPING.value,
+        )
         if rec.status != RemoteSessionLifecycleState.STOPPING.value:
             rec.status = RemoteSessionLifecycleState.STOPPING.value
             await session.flush()
@@ -1229,10 +1223,7 @@ class RemoteSessionEventService:
             )
 
         try:
-            if (
-                rec.session_type == RemoteSessionType.CONSOLE.value
-                or rec.session_type == "console"
-            ):
+            if can_have_command and rec.session_type == RemoteSessionType.CONSOLE.value:
                 timeout = data.timeout_sec if data.timeout_sec is not None else 5.0
                 await self._await_console_command_or_timeout(
                     session, rec, timeout_sec=timeout
@@ -1278,39 +1269,58 @@ class RemoteSessionEventService:
         rec: RemoteSession,
         timeout_sec: float,
     ) -> None:
-        cmd = self.get_in_flight_command(rec.session_id)
+        cmd = await self.get_in_flight_command(session, rec.session_id)
         if cmd is None:
             return
 
-        log.info(
-            "Console session %s has in-flight command %s; waiting up to %.2fs for completion",
-            rec.session_id,
-            cmd.command_id,
-            timeout_sec,
-        )
+        # STOP holds the session row. Completion appends an event independently.
+        # Redis is only a wakeup. Re-read after subscribing and at the deadline.
+        changed = asyncio.Event()
+        listener = None
         try:
-            await asyncio.wait_for(cmd.done_event.wait(), timeout=timeout_sec)
-            log.info(
-                "In-flight command %s for session %s completed before stop timeout",
-                cmd.command_id,
-                rec.session_id,
-            )
-        except TimeoutError:
-            log.warning(
-                "In-flight command %s for session %s timed out after %.2fs; completing stop flow",
-                cmd.command_id,
-                rec.session_id,
-                timeout_sec,
-            )
+            deadline = asyncio.get_running_loop().time() + timeout_sec
+            try:
+                async with asyncio.timeout_at(deadline):
+                    listener = await relay(
+                        redis_helper.get_client(),
+                        f"app1.console.done.{rec.session_id}",
+                        lambda _: changed.set(),
+                    )
+            except RedisError, OSError, RuntimeError, TimeoutError:
+                log.warning("Console wakeup unavailable, checking at deadline")
+            while asyncio.get_running_loop().time() < deadline:
+                changed.clear()
+                if await self.get_in_flight_command(session, rec.session_id) is None:
+                    return
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await changed.wait()
+                except TimeoutError:
+                    break
+        finally:
+            if listener is not None:
+                listener.cancel()
+                await asyncio.gather(listener, return_exceptions=True)
+        cmd = await self.get_in_flight_command(session, rec.session_id)
+        if cmd is not None:
             await self.timeout_console_command(
                 session,
                 session_id=rec.session_id,
-                command_id=cmd.command_id,
+                command_id=cmd.payload["command_id"],
                 tenant_id=rec.tenant_id,
                 terminal_id=rec.terminal_id,
                 device_id=rec.device_id,
                 correlation_id=cmd.correlation_id,
             )
+
+    @staticmethod
+    async def command_committed(session_id: str) -> None:
+        try:
+            await redis_helper.get_client().publish(
+                f"app1.console.done.{session_id}", "1"
+            )
+        except RedisError, OSError, RuntimeError:
+            log.warning("Console wakeup failed after commit")
 
     async def _teardown_video_session(
         self, rec: RemoteSession, reason: str = "stop"
@@ -1331,8 +1341,38 @@ class RemoteSessionEventService:
         await lease_registry.revoke(lease.lease_id, reason=reason)
         log.info("Revoked video stream lease %s for sn=%s", lease.lease_id, rec.sn)
 
-    def get_in_flight_command(self, session_id: str) -> InFlightCommand | None:
-        return self._in_flight_commands.get(session_id)
+    @staticmethod
+    async def get_in_flight_command(
+        session: AsyncSession, session_id: str
+    ) -> RemoteSessionEvent | None:
+        event = RemoteSessionEvent
+        finish = aliased(event)
+        completed = (
+            select(finish.cursor)
+            .where(
+                finish.session_id == event.session_id,
+                finish.cursor > event.cursor,
+                finish.event_type.in_(
+                    (
+                        RemoteSessionEventType.CONSOLE_COMMAND_COMPLETED,
+                        RemoteSessionEventType.CONSOLE_COMMAND_TIMED_OUT,
+                    )
+                ),
+                finish.payload["command_id"].astext
+                == event.payload["command_id"].astext,
+            )
+            .exists()
+        )
+        return await session.scalar(
+            select(event)
+            .where(
+                event.session_id == session_id,
+                event.event_type == RemoteSessionEventType.CONSOLE_COMMAND_STARTED,
+                ~completed,
+            )
+            .order_by(event.cursor.desc())
+            .limit(1)
+        )
 
     async def start_console_command(
         self,
@@ -1343,7 +1383,7 @@ class RemoteSessionEventService:
         correlation_id: str | None = None,
         payload: dict[str, Any] | None = None,
     ) -> RemoteSessionEvent:
-        rec = await self.get_session(session, session_id)
+        rec = await self.get_session_for_update(session, session_id)
         if rec is None:
             raise ValueError(f"Session '{session_id}' not found")
 
@@ -1354,13 +1394,12 @@ class RemoteSessionEventService:
                 status=rec.status,
             )
 
-        cmd = InFlightCommand(
-            command_id=command_id,
-            session_id=session_id,
-            started_at=datetime.now(UTC),
-            correlation_id=correlation_id,
-        )
-        self._in_flight_commands[session_id] = cmd
+        if await self.get_in_flight_command(session, session_id) is not None:
+            raise ConsoleCommandForbiddenError(
+                "Console command already running",
+                session_id=session_id,
+                status=rec.status,
+            )
 
         return await self.record_console_command_started(
             session,
@@ -1385,10 +1424,10 @@ class RemoteSessionEventService:
         payload: dict[str, Any] | None = None,
     ) -> RemoteSessionEvent:
         rec = await self.get_session(session, session_id)
-        cmd = self._in_flight_commands.pop(session_id, None)
-        if cmd is not None:
-            cmd.exit_code = exit_code
-            cmd.done_event.set()
+        if correlation_id is None:
+            cmd = await self.get_in_flight_command(session, session_id)
+            if cmd and cmd.payload.get("command_id") == command_id:
+                correlation_id = cmd.correlation_id
 
         sn = rec.sn if rec else ""
         return await self.record_console_command_completed(
@@ -1400,7 +1439,7 @@ class RemoteSessionEventService:
             tenant_id=rec.tenant_id if rec else None,
             terminal_id=rec.terminal_id if rec else None,
             device_id=rec.device_id if rec else None,
-            correlation_id=correlation_id or (cmd.correlation_id if cmd else None),
+            correlation_id=correlation_id,
             payload=payload,
         )
 
@@ -1417,10 +1456,10 @@ class RemoteSessionEventService:
         payload: dict[str, Any] | None = None,
     ) -> RemoteSessionEvent:
         rec = await self.get_session(session, session_id) if not terminal_id else None
-        cmd = self._in_flight_commands.pop(session_id, None)
-        if cmd is not None:
-            cmd.timed_out = True
-            cmd.done_event.set()
+        if correlation_id is None:
+            cmd = await self.get_in_flight_command(session, session_id)
+            if cmd and cmd.payload.get("command_id") == command_id:
+                correlation_id = cmd.correlation_id
 
         sn = rec.sn if rec else ""
         return await self.record_console_command_timed_out(
@@ -1431,7 +1470,7 @@ class RemoteSessionEventService:
             tenant_id=tenant_id or (rec.tenant_id if rec else None),
             terminal_id=terminal_id or (rec.terminal_id if rec else None),
             device_id=device_id or (rec.device_id if rec else None),
-            correlation_id=correlation_id or (cmd.correlation_id if cmd else None),
+            correlation_id=correlation_id,
             payload=payload,
         )
 

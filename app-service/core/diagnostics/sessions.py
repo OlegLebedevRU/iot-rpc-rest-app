@@ -3,14 +3,10 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
-
-from redis.exceptions import (
-    ConnectionError as RedisConnectionError,
-    TimeoutError as RedisTimeoutError,
-)
+from uuid import UUID, uuid4
 
 from core.diagnostics.schemas import (
+    BackendErrorMessage,
     BackendStatusMessage,
     DeviceOutputEnvelope,
     DiagnosticSessionKind,
@@ -18,6 +14,7 @@ from core.diagnostics.schemas import (
 )
 from core.logging_config import setup_module_logger
 from core.redis_helper import redis_helper
+from core.signals import relay
 
 log = setup_module_logger(__name__, "diagnostics.log")
 
@@ -28,7 +25,7 @@ class DiagnosticSession:
     session_id: UUID | str
     kind: DiagnosticSessionKind
     ttl_sec: int
-    queue: asyncio.Queue = field(default_factory=asyncio.Queue)
+    queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=128))
     command_id: str | None = None
     stream: str | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -92,22 +89,29 @@ class DiagnosticsSessionRegistry:
             return removed
 
     async def route_output(self, sn: str, envelope: DeviceOutputEnvelope) -> bool:
-        session = await self.get(sn, envelope.session_id)
-        if session is None:
-            async with self._lock:
-                candidate = self._sessions.get(self._key(sn, envelope.session_id))
-                if candidate and candidate.closing and not candidate.is_expired():
-                    session = candidate
-        if session is None:
-            return False
+        return self._deliver(sn, envelope)
 
+    def _deliver(self, sn: str, envelope: DeviceOutputEnvelope) -> bool:
+        # A closing command can still emit its final EOF.
+        session = self._sessions.get(self._key(sn, envelope.session_id))
+        if session is None or session.is_expired():
+            return False
         if envelope.seq in session.seen_seqs:
             return True
-
+        if session.queue.full() or len(session.seen_seqs) >= 65536:
+            self._sessions.pop(self._key(sn, envelope.session_id), None)
+            if session.queue.full():
+                session.queue.get_nowait()
+                session.queue.task_done()
+            session.queue.put_nowait(
+                BackendErrorMessage(
+                    session_id=UUID(str(session.session_id)), error="output_overflow"
+                )
+            )
+            return False
         session.seen_seqs.add(envelope.seq)
-        message = output_to_backend_message(sn, envelope)
         session.bytes_sent += len(envelope.data.encode("utf-8"))
-        await session.queue.put(message)
+        session.queue.put_nowait(output_to_backend_message(sn, envelope))
         return True
 
     async def cleanup_expired(self) -> list[DiagnosticSession]:
@@ -129,130 +133,48 @@ class DiagnosticsSessionRegistry:
             ]
 
 
-class RedisDiagnosticsSessionRegistry(DiagnosticsSessionRegistry):
-    @property
-    def _client(self):
-        return redis_helper.get_client()
+class ConsoleInbox(DiagnosticsSessionRegistry):
+    """One bounded inbox per accepted WebSocket, no reconstruction of queues."""
+
+    def __init__(self, sn: str, lease_id: UUID) -> None:
+        super().__init__()
+        self.sn = sn
+        self.lease_id = str(lease_id)
+        self.channel = f"app1.console.{uuid4().hex}"
+
+    async def listen(self) -> asyncio.Task:
+        return await relay(redis_helper.get_client(), self.channel, self.receive)
+
+    def receive(self, raw: str) -> None:
+        self._deliver(self.sn, DeviceOutputEnvelope.model_validate_json(raw))
 
     async def register(self, session: DiagnosticSession) -> DiagnosticSession:
-        res = await super().register(session)
-        client = self._client
-        diag_key = f"l4d:diag:session:{session.session_id}"
-        try:
-            await client.hset(
-                diag_key,
-                mapping={
-                    "sn": session.sn,
-                    "session_id": str(session.session_id),
-                    "kind": str(session.kind),
-                    "ttl_sec": str(session.ttl_sec),
-                    "command_id": str(session.command_id or ""),
-                    "stream": str(session.stream or ""),
-                    "created_at": session.created_at.isoformat(),
-                    "closing": "1" if session.closing else "0",
-                    "bytes_sent": str(session.bytes_sent),
-                },
-            )
-            await client.expire(diag_key, session.ttl_sec)
-        except (RedisConnectionError, RedisTimeoutError) as exc:
-            log.warning("Redis error during register diag session: %s", exc)
-        return res
-
-    async def get(self, sn: str, session_id: UUID | str) -> DiagnosticSession | None:
-        sess = await super().get(sn, session_id)
-        if sess is not None:
-            return sess
-        client = self._client
-        diag_key = f"l4d:diag:session:{session_id}"
-        try:
-            raw_values = await client.hgetall(diag_key)
-            raw = {
-                (k.decode() if isinstance(k, bytes) else k): (
-                    v.decode() if isinstance(v, bytes) else v
-                )
-                for k, v in raw_values.items()
-            }
-            if raw and raw.get("sn") == sn and raw.get("closing") != "1":
-                created_at = datetime.fromisoformat(raw["created_at"])
-                ttl_sec = int(raw.get("ttl_sec", 60))
-                now = datetime.now(UTC)
-                if (now - created_at).total_seconds() < ttl_sec:
-                    restored = DiagnosticSession(
-                        sn=sn,
-                        session_id=session_id,
-                        kind=raw.get("kind", "output"),  # type: ignore
-                        ttl_sec=ttl_sec,
-                        command_id=raw.get("command_id") or None,
-                        stream=raw.get("stream") or None,
-                        created_at=created_at,
-                        closing=False,
-                        bytes_sent=int(raw.get("bytes_sent", 0)),
-                    )
-                    async with self._lock:
-                        self._sessions[self._key(sn, session_id)] = restored
-                    return restored
-        except (RedisConnectionError, RedisTimeoutError) as exc:
-            log.warning("Redis error during get diag session: %s", exc)
-        return None
-
-    async def mark_closing(
-        self, sn: str, session_id: UUID | str
-    ) -> DiagnosticSession | None:
-        res = await super().mark_closing(sn, session_id)
-        client = self._client
-        diag_key = f"l4d:diag:session:{session_id}"
-        try:
-            if await client.exists(diag_key):
-                await client.hset(diag_key, "closing", "1")
-        except (RedisConnectionError, RedisTimeoutError) as exc:
-            log.warning("Redis error during mark_closing diag session: %s", exc)
-        return res
-
-    async def remove(self, sn: str, session_id: UUID | str) -> DiagnosticSession | None:
-        res = await super().remove(sn, session_id)
-        client = self._client
-        diag_key = f"l4d:diag:session:{session_id}"
-        try:
-            await client.delete(diag_key)
-        except (RedisConnectionError, RedisTimeoutError) as exc:
-            log.warning("Redis error during remove diag session: %s", exc)
-        return res
-
-    async def remove_all_for_sn(self, sn: str) -> list[DiagnosticSession]:
-        removed = await super().remove_all_for_sn(sn)
-        client = self._client
-        try:
-            keys = await client.keys("l4d:diag:session:*")
-            for k in keys:
-                sess_sn = await client.hget(k, "sn")
-                if sess_sn == sn:
-                    await client.delete(k)
-        except (RedisConnectionError, RedisTimeoutError) as exc:
-            log.warning("Redis error during remove_all_for_sn diag sessions: %s", exc)
-        return removed
-
-    async def cleanup_expired(self) -> list[DiagnosticSession]:
-        removed = await super().cleanup_expired()
-        client = self._client
-        now = datetime.now(UTC)
-        try:
-            keys = await client.keys("l4d:diag:session:*")
-            for k in keys:
-                created_raw = await client.hget(k, "created_at")
-                ttl_raw = await client.hget(k, "ttl_sec")
-                if created_raw and ttl_raw:
-                    dt = datetime.fromisoformat(
-                        created_raw.decode()
-                        if isinstance(created_raw, bytes)
-                        else created_raw
-                    )
-                    ttl = int(ttl_raw)
-                    if (now - dt).total_seconds() >= ttl:
-                        await client.delete(k)
-        except (RedisConnectionError, RedisTimeoutError) as exc:
-            log.warning("Redis error during cleanup_expired diag sessions: %s", exc)
-        return removed
+        if session.sn != self.sn or len(self._sessions) >= 16:
+            raise ValueError("console_session_limit")
+        # Keep the reservation through the terminal deadline, even after EOF.
+        # Late output must never reach a reused browser-provided session ID.
+        if not await redis_helper.get_client().set(
+            f"l4d:diag:{self.sn}:{session.session_id}",
+            f"{self.lease_id}:{self.channel}",
+            nx=True,
+            ex=session.ttl_sec + 5,
+        ):
+            raise ValueError("console_session_conflict")
+        return await super().register(session)
 
 
-registry = RedisDiagnosticsSessionRegistry()
-diagnostics_session_registry = registry
+class OutputRouter(DiagnosticsSessionRegistry):
+    async def route_output(self, sn: str, envelope: DeviceOutputEnvelope) -> bool:
+        client = redis_helper.get_client()
+        route, active = await client.mget(
+            [f"l4d:diag:{sn}:{envelope.session_id}", f"l4d:lease:active:{sn}"]
+        )
+        if not isinstance(route, str) or not active:
+            return False
+        owner, _, channel = route.partition(":")
+        if owner != active or not channel.startswith("app1.console."):
+            return False
+        return bool(await client.publish(channel, envelope.model_dump_json()))
+
+
+registry = OutputRouter()

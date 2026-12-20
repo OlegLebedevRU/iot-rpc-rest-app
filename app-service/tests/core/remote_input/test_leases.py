@@ -6,9 +6,6 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-
-from core.diagnostics.schemas import DiagnosticSessionKind
-from core.diagnostics.sessions import DiagnosticSession, registry as diag_registry
 from core.remote_input.leases import LeaseConflictError, LeaseRegistry, mask_user_id
 from core.remote_input.schemas import StreamStopCommand
 
@@ -363,18 +360,8 @@ async def test_lease_revoke_publishes_stream_stop(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_lease_revoke_console_closes_diagnostics_sessions():
+async def test_console_revoke_notifies_owning_socket():
     registry = LeaseRegistry()
-
-    sess = DiagnosticSession(
-        sn="SN_DIAG",
-        session_id=uuid4(),
-        kind=DiagnosticSessionKind.LIVE_LOG,
-        ttl_sec=60,
-    )
-    await diag_registry.register(sess)
-    assert await diag_registry.get("SN_DIAG", sess.session_id) is not None
-
     lease = await registry.acquire(
         org_id=1,
         device_id=10,
@@ -385,10 +372,10 @@ async def test_lease_revoke_console_closes_diagnostics_sessions():
         scope="console",
     )
 
+    revoked = await registry.subscribe_revocation(lease.lease_id)
+    assert revoked is not None
     await registry.revoke(lease.lease_id, reason="console_closed")
-
-    # Diagnostics session registry must have been cleared for this SN
-    assert await diag_registry.get("SN_DIAG", sess.session_id) is None
+    assert await asyncio.wait_for(revoked.get(), 1) == "console_closed"
 
 
 @pytest.mark.asyncio

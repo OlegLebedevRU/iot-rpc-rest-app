@@ -34,7 +34,7 @@ class RunConfig(BaseModel):
 
 
 class GunicornConfig(BaseModel):
-    """A single HTTP owner handles local callbacks. The coordinator is separate."""
+    """One or two HTTP workers share a separate coordinator."""
 
     host: str = "0.0.0.0"
     port: int = 8000

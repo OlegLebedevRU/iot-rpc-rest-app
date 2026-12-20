@@ -222,14 +222,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # Direct ASGI startup (including tests) keeps a single combined lifecycle.
     role = getattr(app.state, "role", "combined")
     fd = getattr(app.state, "bootstrap_fd", None)
-    web = role != "coordinator"
     background = role != "http"
     tasks: list[asyncio.Future] = []
     scheduler = None
     try:
-        if web:
-            importlib.import_module("core.topologys.fs_queues")
         if background:
+            importlib.import_module("core.topologys.fs_queues")
             importlib.import_module("core.topologys.internal_bus")
             importlib.import_module("core.topologys.ctl")
         log.info(
@@ -267,7 +265,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             if settings.faststream.topology_watchdog_enabled:
                 workers.append(_rmq_topology_watchdog)
             scheduler = _schedule()
-        if web:
             workers.append(_remote_input_cleanup_loop)
         if settings.camera.monotonic_runtime_enabled:
             from core.camera.changes import listen

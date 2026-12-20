@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, cast
@@ -214,27 +213,6 @@ async def _after_revoke(
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("Failed to publish stream_stop on lease revoke: %s", exc)
-
-    if lease.scope == "console":
-        try:
-            from core.diagnostics.sessions import diagnostics_session_registry
-
-            diag_sessions = await diagnostics_session_registry.remove_all_for_sn(
-                lease.sn
-            )
-            for sess in diag_sessions:
-                if ws := getattr(sess, "ws", None):
-                    with suppress(RuntimeError, OSError):
-                        await ws.close(code=4409, reason=f"lease_revoked:{reason}")
-            log.info(
-                "Closed %d diagnostics session(s) on console lease revoke for sn=%s",
-                len(diag_sessions),
-                lease.sn,
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.warning(
-                "Failed to remove diagnostics sessions on console revoke: %s", exc
-            )
 
 
 class LeaseRegistry:
@@ -639,7 +617,7 @@ class RedisLeaseRegistry:
     def __init__(self) -> None:
         self._leases_by_id: dict[UUID, Lease] = {}
         self._active_by_sn: dict[str, UUID] = {}
-        self._active_ws_leases: set[UUID] = set()
+        self._active_ws_leases: dict[UUID, str] = {}
         self._listeners: dict[UUID, list[asyncio.Queue[str]]] = {}
         self._lock = asyncio.Lock()
         self._pubsub_task: asyncio.Task | None = None
@@ -964,7 +942,7 @@ class RedisLeaseRegistry:
                         ),
                     )
                     await pipe.execute()
-                self._active_ws_leases.discard(lease_id)
+                self._active_ws_leases.pop(lease_id, None)
                 await _after_revoke(
                     lease, reason, list(self._listeners.get(lease_id, []))
                 )
@@ -1099,14 +1077,26 @@ class RedisLeaseRegistry:
                 await asyncio.gather(self._pubsub_task, return_exceptions=True)
                 self._pubsub_task = None
 
-    async def _ws(self, lease_id: UUID, connected: bool) -> bool:
+    async def _ws(self, lease_id: UUID, connected: bool, owner: str) -> bool:
         key = f"l4d:lease:{lease_id}"
         for _ in range(5):
             try:
                 async with self._client.pipeline() as pipe:
                     await pipe.watch(key)
                     raw = await pipe.hgetall(key)
-                    if not raw or (connected and not _decoded(raw).is_active()):
+                    if not raw:
+                        return False
+                    if connected:
+                        if (
+                            raw.get("ws_connected") == "1"
+                            or not _decoded(raw).is_active()
+                        ):
+                            return False
+                        active = f"l4d:lease:active:{raw['sn']}"
+                        await pipe.watch(active)
+                        if await pipe.get(active) != str(lease_id):
+                            return False
+                    elif raw.get("ws_owner") != owner:
                         return False
                     disconnected_at = "" if connected else datetime.now(UTC).isoformat()
                     pipe.multi()
@@ -1114,6 +1104,7 @@ class RedisLeaseRegistry:
                         key,
                         mapping={
                             "ws_connected": "1" if connected else "0",
+                            "ws_owner": owner if connected else "",
                             "ws_disconnected_at": disconnected_at,
                         },
                     )
@@ -1125,15 +1116,18 @@ class RedisLeaseRegistry:
 
     async def mark_ws_connected(self, lease_id: UUID) -> bool:
         async with self._lock:
-            if lease_id in self._active_ws_leases or not await self._ws(lease_id, True):
+            owner = uuid4().hex
+            if lease_id in self._active_ws_leases or not await self._ws(
+                lease_id, True, owner
+            ):
                 return False
-            self._active_ws_leases.add(lease_id)
+            self._active_ws_leases[lease_id] = owner
             return True
 
     async def mark_ws_disconnected(self, lease_id: UUID) -> None:
         async with self._lock:
-            self._active_ws_leases.discard(lease_id)
-            await self._ws(lease_id, False)
+            if owner := self._active_ws_leases.pop(lease_id, None):
+                await self._ws(lease_id, False, owner)
 
 
 lease_registry: LeaseRegistryProtocol = RedisLeaseRegistry()

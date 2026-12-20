@@ -17,7 +17,7 @@ import pytest
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux Gunicorn")
 
 
-def _serve(port: int, root: Path) -> None:
+def _serve(port: int, root: Path, workers: int) -> None:
     import asyncio
     import logging
     from unittest.mock import AsyncMock, patch
@@ -40,6 +40,7 @@ def _serve(port: int, root: Path) -> None:
 
         app = run_main.main_app
         api.settings.gunicorn.port = port
+        api.settings.gunicorn.workers = workers
         api.settings.gunicorn.host = "127.0.0.1"
         api.settings.remote_input.video_v2_enabled = True
         api.settings.camera.monotonic_runtime_enabled = False
@@ -53,12 +54,10 @@ def _serve(port: int, root: Path) -> None:
 
         async def start():
             await report("start")
-            expected = (
-                "internal_bus" if app.state.role == "coordinator" else "fs_queues"
-            )
-            assert ("core.topologys.ctl" in sys.modules) == (expected == "internal_bus")
-            for name in ("internal_bus", "fs_queues"):
-                assert ("core.topologys." + name in sys.modules) == (name == expected)
+            for name in ("internal_bus", "ctl", "fs_queues"):
+                assert ("core.topologys." + name in sys.modules) == (
+                    app.state.role == "coordinator"
+                )
 
         api._start_broker_with_retry = start
         api._sync_rmq_device_definitions_on_startup = lambda: report("acl")
@@ -119,18 +118,19 @@ def _serve(port: int, root: Path) -> None:
         run_main.main()
 
 
-def test_http_replacement_does_not_repeat_bootstrap(tmp_path):
+@pytest.mark.parametrize("workers", [1, 2])
+def test_http_replacement_does_not_repeat_bootstrap(tmp_path, workers):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     process = subprocess.Popen(
-        [sys.executable, __file__, str(port), str(tmp_path)],
+        [sys.executable, __file__, str(port), str(tmp_path), str(workers)],
         cwd=Path(__file__).resolve().parents[3],
         env={**os.environ, "PYTHONPATH": "."},
         start_new_session=True,
     )
 
-    def worker(old=None):
+    def worker(old):
         deadline = time.monotonic() + 25
         while time.monotonic() < deadline and process.poll() is None:
             try:
@@ -139,18 +139,21 @@ def test_http_replacement_does_not_repeat_bootstrap(tmp_path):
                 ) as response:
                     data = json.load(response)
                 assert data["role"] == "http"
-                if data["pid"] != old:
+                if data["pid"] not in old:
                     return data["pid"]
             except OSError:
                 time.sleep(0.1)
         raise AssertionError("HTTP worker unavailable")
 
     try:
-        first = worker()
+        seen = set()
+        for _ in range(workers):
+            seen.add(worker(seen))
+        first = min(seen)
         os.kill(first, signal.SIGTERM)
-        assert worker(first) != first
+        assert worker(seen) not in seen
         events = (tmp_path / "events").read_text().splitlines()
-        assert sum(e.startswith("start http ") for e in events) == 2
+        assert sum(e.startswith("start http ") for e in events) == workers + 1
         if os.environ.get("APP1_TEST_REDIS_SOCKET"):
             pid = next(
                 e.split()[-1] for e in events if e.startswith("start coordinator ")
@@ -169,4 +172,4 @@ def test_http_replacement_does_not_repeat_bootstrap(tmp_path):
 
 
 if __name__ == "__main__":
-    _serve(int(sys.argv[1]), Path(sys.argv[2]))
+    _serve(int(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]))

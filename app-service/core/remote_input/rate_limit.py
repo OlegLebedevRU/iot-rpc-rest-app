@@ -1,49 +1,38 @@
-from __future__ import annotations
+"""A shared one-second token bucket. Redis expires idle leases automatically."""
 
-import asyncio
 import time
 from uuid import UUID
 
+from redis.exceptions import WatchError
 
-class TokenBucket:
-    def __init__(self, rate_per_sec: float, capacity: float | None = None) -> None:
-        self.rate = float(rate_per_sec)
-        self.capacity = float(capacity if capacity is not None else rate_per_sec)
-        self.tokens = self.capacity
-        self.last_check = time.monotonic()
-
-    def allow(self, cost: float = 1.0) -> bool:
-        now = time.monotonic()
-        elapsed = now - self.last_check
-        self.last_check = now
-        self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
-        if self.tokens >= cost:
-            self.tokens -= cost
-            return True
-        return False
+from core.redis_helper import redis_helper
 
 
 class RateLimiter:
-    def __init__(self) -> None:
-        self._buckets: dict[tuple[UUID, str], TokenBucket] = {}
-        self._lock = asyncio.Lock()
-
     async def check_rate_limit(
         self, lease_id: UUID, cmd_type: str, rate_per_sec: float
     ) -> bool:
-        async with self._lock:
-            key = (lease_id, cmd_type)
-            bucket = self._buckets.get(key)
-            if bucket is None:
-                bucket = TokenBucket(rate_per_sec=rate_per_sec)
-                self._buckets[key] = bucket
-            return bucket.allow()
-
-    async def cleanup_lease(self, lease_id: UUID) -> None:
-        async with self._lock:
-            keys_to_remove = [k for k in self._buckets if k[0] == lease_id]
-            for k in keys_to_remove:
-                self._buckets.pop(k, None)
+        if rate_per_sec < 1:
+            return False
+        key = f"l4d:rate:{lease_id}:{cmd_type}"
+        # All workers use the same host monotonic clock. The stored time is
+        # when the bucket will be full again. Denials do not extend its TTL.
+        for _ in range(4):
+            async with redis_helper.get_client().pipeline() as pipe:
+                try:
+                    await pipe.watch(key)
+                    previous = await pipe.get(key)
+                    now = time.monotonic()
+                    deadline = max(float(previous or 0), now) + 1 / rate_per_sec
+                    if deadline > now + 1:
+                        return False
+                    pipe.multi()
+                    pipe.set(key, str(deadline), ex=1)
+                    await pipe.execute()
+                    return True
+                except WatchError:
+                    continue
+        return False
 
 
 rate_limiter = RateLimiter()

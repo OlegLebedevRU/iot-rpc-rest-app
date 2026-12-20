@@ -1,4 +1,4 @@
-"""One socket owner and one coordinator, supervised by the same Gunicorn master."""
+"""HTTP workers and one coordinator, supervised by the same Gunicorn master."""
 
 import fcntl
 import gc
@@ -12,22 +12,21 @@ from core.models import db_helper
 from main import main_app
 
 
-def claim(fd: int) -> str:
+def claim(fd: int, workers: int) -> int:
     """Process locks die with the child, including SIGKILL. Never duplicate a role."""
-    for offset, role in enumerate(("coordinator", "http")):
+    for offset in range(workers + 1):
         try:
             fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, offset)
         except BlockingIOError:
             continue
-        return role
-    raise BlockingIOError("both app1 roles are occupied")
+        return offset
+    raise BlockingIOError("all app1 slots are occupied")
 
 
 def main():
-    if settings.gunicorn.workers != 1:
-        raise ValueError(
-            "WEB_CONCURRENCY must be 1 for console and WebSocket ownership"
-        )
+    workers = settings.gunicorn.workers
+    if workers not in (1, 2):
+        raise ValueError("app1 supports one or two HTTP workers")
     options = get_app_options(
         host=settings.gunicorn.host,
         port=settings.gunicorn.port,
@@ -43,7 +42,8 @@ def main():
             deadline = time.monotonic() + options["graceful_timeout"] + 2
             while True:
                 try:
-                    role = claim(slots.fileno())
+                    slot = claim(slots.fileno(), workers)
+                    role = "coordinator" if slot == 0 else "http"
                     break
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
@@ -55,7 +55,11 @@ def main():
                 worker.sockets = []
             main_app.state.role = role
             main_app.state.bootstrap_fd = slots.fileno()
-            db_helper.split_budget(role == "coordinator")
+            db_helper.split_budget(slot, workers)
+            if slot:
+                limits = settings.remote_input
+                limits.pending_max_total //= workers
+                limits.pending_max_per_lease //= workers
             server.log.info("app1 role=%s pid=%s", role, os.getpid())
 
         options["post_fork"] = after_fork

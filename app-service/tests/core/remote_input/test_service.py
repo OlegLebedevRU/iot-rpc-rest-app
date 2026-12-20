@@ -5,14 +5,13 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
-
 from core.remote_input.leases import LeaseRegistry
 from core.remote_input.pending import PendingCommandRegistry, PendingResult
 from core.remote_input.presence import PresenceRegistry
 from core.remote_input.rate_limit import RateLimiter
 from core.remote_input.schemas import DisplayInfo, InventoryInfo
 from core.remote_input.service import RemoteInputService
+from fastapi import HTTPException
 
 
 @pytest.fixture
@@ -130,7 +129,7 @@ async def test_mouse_click_nack(service_env):
 
 @pytest.mark.asyncio
 async def test_mouse_click_timeout_unconfirmed_no_retry(service_env):
-    srv, leases, pending, _ = service_env
+    srv, leases, _, _ = service_env
 
     lease = await leases.acquire(
         org_id=1,
@@ -141,22 +140,23 @@ async def test_mouse_click_timeout_unconfirmed_no_retry(service_env):
         ttl_sec=60,
     )
 
-    with patch(
-        "core.remote_input.service.send_ctl_command", new_callable=AsyncMock
-    ) as mock_send:
-        # Patch timeout to be fast for test
-        with patch("core.config.settings.remote_input.click_ack_timeout_ms", 20):
-            res = await srv.mouse_click(
-                lease_id=lease.lease_id,
-                org_id=1,
-                x=100,
-                y=200,
-            )
+    with (
+        patch(
+            "core.remote_input.service.send_ctl_command", new_callable=AsyncMock
+        ) as mock_send,
+        patch("core.config.settings.remote_input.click_ack_timeout_ms", 20),
+    ):
+        res = await srv.mouse_click(
+            lease_id=lease.lease_id,
+            org_id=1,
+            x=100,
+            y=200,
+        )
 
-            assert res.result == "unconfirmed"
-            assert res.code == "ack_timeout"
-            # Exactly one attempt, no automatic retry!
-            assert mock_send.call_count == 1
+        assert res.result == "unconfirmed"
+        assert res.code == "ack_timeout"
+        # Exactly one attempt, no automatic retry!
+        assert mock_send.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -181,9 +181,11 @@ async def test_pointer_move_and_rate_limit(service_env):
 
         # Exhaust rate limit
         with patch("core.config.settings.remote_input.move_rate_per_sec", 1):
-            # First one passes or uses up bucket
-            srv.limiter._buckets.clear()
+            # A different HTTP worker sees the same one-second budget.
+            await asyncio.sleep(1.05)
+            srv.limiter = RateLimiter()
             await srv.pointer_move(lease_id=lease.lease_id, org_id=1, x=10, y=20)
+            srv.limiter = RateLimiter()
             # Immediate second should be rate limited
             with pytest.raises(HTTPException) as exc_info:
                 await srv.pointer_move(lease_id=lease.lease_id, org_id=1, x=10, y=20)

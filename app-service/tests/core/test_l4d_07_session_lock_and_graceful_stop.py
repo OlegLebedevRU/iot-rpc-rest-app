@@ -2,12 +2,9 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import pytest
-import sqlalchemy as sa
-from httpx import ASGITransport, AsyncClient
-
 from core.models.remote_sessions import RemoteSession, RemoteSessionEvent
 from core.schemas.remote_sessions import (
     RemoteSessionCreate,
@@ -23,11 +20,23 @@ from core.services.remote_session_event_service import (
     RemoteSessionEventService,
     remote_session_event_service,
 )
+from httpx import ASGITransport, AsyncClient
 from main import main_app
+from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+
+def request_body[T: BaseModel](model: type[T], **values: Any) -> T:
+    return model.model_validate(values)
 
 
 class SessionLockInMemoryAsyncSession:
     """In-memory async session providing real transaction semantics and unique constraint simulation."""
+
+    @property
+    def db(self) -> AsyncSession:
+        return cast(AsyncSession, self)
 
     def __init__(self) -> None:
         self.sessions: dict[str, RemoteSession] = {}
@@ -53,7 +62,7 @@ class SessionLockInMemoryAsyncSession:
                         and existing.sn == obj.sn
                         and existing.status in active_statuses
                     ):
-                        raise sa.exc.IntegrityError(
+                        raise IntegrityError(
                             f"UNIQUE constraint failed: tb_remote_sessions.sn on '{obj.sn}'",
                             params={},
                             orig=Exception("uq_active_remote_session_per_sn"),
@@ -108,6 +117,26 @@ class SessionLockInMemoryAsyncSession:
 
         stmt_str = str(stmt).lower()
         if "tb_remote_session_events" in stmt_str or "event" in stmt_str:
+            if (
+                target_sess_id
+                and target_event_type == RemoteSessionEventType.CONSOLE_COMMAND_STARTED
+            ):
+                finished = set()
+                for event in reversed(self.events):
+                    if event.session_id != target_sess_id:
+                        continue
+                    command = event.payload.get("command_id")
+                    if event.event_type in (
+                        RemoteSessionEventType.CONSOLE_COMMAND_COMPLETED,
+                        RemoteSessionEventType.CONSOLE_COMMAND_TIMED_OUT,
+                    ):
+                        finished.add(command)
+                    elif (
+                        event.event_type == target_event_type
+                        and command not in finished
+                    ):
+                        return event
+                return None
             if target_event_id is not None:
                 for ev in self.events:
                     if ev.event_id == target_event_id:
@@ -127,9 +156,8 @@ class SessionLockInMemoryAsyncSession:
                 for s in self.sessions.values():
                     if s.operation_id == target_op_id:
                         return s
-            if target_sess_id is not None:
-                if target_sess_id in self.sessions:
-                    return self.sessions[target_sess_id]
+            if target_sess_id is not None and target_sess_id in self.sessions:
+                return self.sessions[target_sess_id]
             if target_sn is not None:
                 active_statuses = {
                     RemoteSessionLifecycleState.REQUESTED.value,
@@ -145,7 +173,7 @@ class SessionLockInMemoryAsyncSession:
 
         try:
             params = stmt.compile().params
-        except Exception:
+        except SQLAlchemyError, AttributeError:
             params = {}
 
         for p in params.values():
@@ -210,7 +238,8 @@ async def test_mutual_exclusion_console_blocks_video_and_video_blocks_console():
     service = RemoteSessionEventService()
 
     # 1. Start console session on SN_MUTUAL_1
-    req_console = RemoteSessionCreate(
+    req_console = request_body(
+        RemoteSessionCreate,
         operation_id="op-mut-001",
         tenant_id=10,
         terminal_id="term-1",
@@ -218,12 +247,13 @@ async def test_mutual_exclusion_console_blocks_video_and_video_blocks_console():
         session_type=RemoteSessionType.CONSOLE,
         auto_start=True,
     )
-    console_sess = await service.create_session(session, req_console)
+    console_sess = await service.create_session(session.db, req_console)
     assert console_sess.status == RemoteSessionLifecycleState.ACTIVE.value
     assert console_sess.session_type == "console"
 
     # 2. Try starting video session on SN_MUTUAL_1 with different operation_id
-    req_video = RemoteSessionCreate(
+    req_video = request_body(
+        RemoteSessionCreate,
         operation_id="op-mut-002",
         tenant_id=10,
         terminal_id="term-1",
@@ -231,7 +261,7 @@ async def test_mutual_exclusion_console_blocks_video_and_video_blocks_console():
         session_type=RemoteSessionType.VIDEO,
     )
     with pytest.raises(RemoteSessionConflictError) as exc_info:
-        await service.create_session(session, req_video)
+        await service.create_session(session.db, req_video)
 
     conflict = exc_info.value
     assert conflict.code == "session_busy"
@@ -241,7 +271,8 @@ async def test_mutual_exclusion_console_blocks_video_and_video_blocks_console():
     assert conflict.active_status == "active"
 
     # 3. Now start video session on a different SN (SN_MUTUAL_2)
-    req_video_2 = RemoteSessionCreate(
+    req_video_2 = request_body(
+        RemoteSessionCreate,
         operation_id="op-mut-003",
         tenant_id=10,
         terminal_id="term-2",
@@ -249,11 +280,12 @@ async def test_mutual_exclusion_console_blocks_video_and_video_blocks_console():
         session_type=RemoteSessionType.VIDEO,
         auto_start=True,
     )
-    video_sess = await service.create_session(session, req_video_2)
+    video_sess = await service.create_session(session.db, req_video_2)
     assert video_sess.status == RemoteSessionLifecycleState.ACTIVE.value
 
     # 4. Try starting console session on SN_MUTUAL_2 -> blocked by active video session!
-    req_console_2 = RemoteSessionCreate(
+    req_console_2 = request_body(
+        RemoteSessionCreate,
         operation_id="op-mut-004",
         tenant_id=10,
         terminal_id="term-2",
@@ -261,7 +293,7 @@ async def test_mutual_exclusion_console_blocks_video_and_video_blocks_console():
         session_type=RemoteSessionType.CONSOLE,
     )
     with pytest.raises(RemoteSessionConflictError) as exc_info2:
-        await service.create_session(session, req_console_2)
+        await service.create_session(session.db, req_console_2)
 
     assert exc_info2.value.active_session_id == video_sess.session_id
     assert exc_info2.value.active_session_type == "video"
@@ -274,7 +306,8 @@ async def test_simultaneous_concurrent_starts_mutual_exclusion():
     service = RemoteSessionEventService()
 
     async def attempt_start(op_id: str, s_type: RemoteSessionType) -> tuple[bool, Any]:
-        req = RemoteSessionCreate(
+        req = request_body(
+            RemoteSessionCreate,
             operation_id=op_id,
             tenant_id=10,
             terminal_id="term-sim",
@@ -283,9 +316,9 @@ async def test_simultaneous_concurrent_starts_mutual_exclusion():
             auto_start=True,
         )
         try:
-            res = await service.create_session(session, req)
+            res = await service.create_session(session.db, req)
             return True, res
-        except (RemoteSessionConflictError, sa.exc.IntegrityError) as err:
+        except (RemoteSessionConflictError, IntegrityError) as err:
             return False, err
 
     results = await asyncio.gather(
@@ -314,54 +347,63 @@ async def test_duplicate_operations_idempotency():
     service = RemoteSessionEventService()
 
     # 1. Initial creation
-    req1 = RemoteSessionCreate(
+    req1 = request_body(
+        RemoteSessionCreate,
         operation_id="op-idem-1",
         tenant_id=10,
         terminal_id="term-idem",
         sn="SN_IDEMPOTENT",
         session_type=RemoteSessionType.CONSOLE,
     )
-    sess1 = await service.create_session(session, req1)
+    sess1 = await service.create_session(session.db, req1)
 
     # 2. Duplicate call with same operation_id
-    req2 = RemoteSessionCreate(
+    req2 = request_body(
+        RemoteSessionCreate,
         operation_id="op-idem-1",
         tenant_id=10,
         terminal_id="term-idem",
         sn="SN_IDEMPOTENT",
         session_type=RemoteSessionType.CONSOLE,
     )
-    sess2 = await service.create_session(session, req2)
+    sess2 = await service.create_session(session.db, req2)
     assert sess1.session_id == sess2.session_id
 
     # 3. Start session
     started1 = await service.start_session(
-        session, sess1.session_id, RemoteSessionStart(operation_id="op-start-1")
+        session.db,
+        sess1.session_id,
+        request_body(RemoteSessionStart, operation_id="op-start-1"),
     )
     assert started1.status == RemoteSessionLifecycleState.ACTIVE.value
 
     # 4. Duplicate start_session
     started2 = await service.start_session(
-        session, sess1.session_id, RemoteSessionStart(operation_id="op-start-1")
+        session.db,
+        sess1.session_id,
+        request_body(RemoteSessionStart, operation_id="op-start-1"),
     )
     assert started2.session_id == sess1.session_id
     assert started2.status == RemoteSessionLifecycleState.ACTIVE.value
 
     # 5. Stop session
     stopped1 = await service.stop_session(
-        session,
+        session.db,
         sess1.session_id,
-        RemoteSessionStop(operation_id="op-stop-1", reason="user_stop"),
+        request_body(RemoteSessionStop, operation_id="op-stop-1", reason="user_stop"),
     )
+    assert stopped1 is not None
     assert stopped1.status == RemoteSessionLifecycleState.CLOSED.value
 
     # 6. Duplicate stop_session
     stopped2 = await service.stop_session(
-        session,
+        session.db,
         sess1.session_id,
-        RemoteSessionStop(operation_id="op-stop-1", reason="user_stop"),
+        request_body(RemoteSessionStop, operation_id="op-stop-1", reason="user_stop"),
     )
+    assert stopped2 is not None
     assert stopped2.session_id == sess1.session_id
+    assert stopped2 is not None
     assert stopped2.status == RemoteSessionLifecycleState.CLOSED.value
 
 
@@ -377,7 +419,8 @@ async def test_crash_recovery_stale_session_eviction():
     service = RemoteSessionEventService(stale_timeout_sec=5.0)
 
     # 1. Create and activate Session 1
-    req1 = RemoteSessionCreate(
+    req1 = request_body(
+        RemoteSessionCreate,
         operation_id="op-crash-1",
         tenant_id=10,
         terminal_id="term-crash",
@@ -385,14 +428,15 @@ async def test_crash_recovery_stale_session_eviction():
         session_type=RemoteSessionType.CONSOLE,
         auto_start=True,
     )
-    sess1 = await service.create_session(session, req1)
+    sess1 = await service.create_session(session.db, req1)
     assert sess1.status == RemoteSessionLifecycleState.ACTIVE.value
 
     # 2. Simulate passage of time beyond stale threshold (e.g. 10s past heartbeat)
     sess1.last_heartbeat_at = datetime.now(UTC) - timedelta(seconds=15)
 
     # 3. Try to create Session 2 on the same SN
-    req2 = RemoteSessionCreate(
+    req2 = request_body(
+        RemoteSessionCreate,
         operation_id="op-crash-2",
         tenant_id=10,
         terminal_id="term-crash",
@@ -400,7 +444,7 @@ async def test_crash_recovery_stale_session_eviction():
         session_type=RemoteSessionType.VIDEO,
         auto_start=True,
     )
-    sess2 = await service.create_session(session, req2)
+    sess2 = await service.create_session(session.db, req2)
 
     # Session 1 was evicted/failed due to stale timeout
     assert sess1.status == RemoteSessionLifecycleState.FAILED.value
@@ -418,7 +462,8 @@ async def test_cleanup_stale_sessions_sweep():
     session = SessionLockInMemoryAsyncSession()
     service = RemoteSessionEventService(stale_timeout_sec=10.0)
 
-    req = RemoteSessionCreate(
+    req = request_body(
+        RemoteSessionCreate,
         operation_id="op-sweep-1",
         tenant_id=10,
         terminal_id="term-sweep",
@@ -426,10 +471,10 @@ async def test_cleanup_stale_sessions_sweep():
         session_type=RemoteSessionType.CONSOLE,
         auto_start=True,
     )
-    sess = await service.create_session(session, req)
+    sess = await service.create_session(session.db, req)
     sess.last_heartbeat_at = datetime.now(UTC) - timedelta(seconds=20)
 
-    evicted = await service.cleanup_stale_sessions(session, stale_timeout_sec=10.0)
+    evicted = await service.cleanup_stale_sessions(session.db, stale_timeout_sec=10.0)
     assert len(evicted) == 1
     assert evicted[0].session_id == sess.session_id
     assert sess.status == RemoteSessionLifecycleState.FAILED.value
@@ -447,21 +492,23 @@ async def test_start_failure_lifecycle():
     service = RemoteSessionEventService()
 
     # 1. Create session (requested)
-    req = RemoteSessionCreate(
+    req = request_body(
+        RemoteSessionCreate,
         operation_id="op-fail-1",
         tenant_id=10,
         terminal_id="term-fail",
         sn="SN_START_FAIL",
         session_type=RemoteSessionType.CONSOLE,
     )
-    sess = await service.create_session(session, req)
+    sess = await service.create_session(session.db, req)
     assert sess.status == RemoteSessionLifecycleState.REQUESTED.value
     assert sess.started_at is None
 
     # 2. Start fails (e.g. device offline)
     failed_sess = await service.mark_session_failed(
-        session, sess.session_id, reason="device_offline"
+        session.db, sess.session_id, reason="device_offline"
     )
+    assert failed_sess is not None
     assert failed_sess.status == RemoteSessionLifecycleState.FAILED.value
     assert failed_sess.close_reason == "device_offline"
     assert (
@@ -478,7 +525,8 @@ async def test_start_failure_lifecycle():
     assert ev_failed[0].lifecycle_state == RemoteSessionLifecycleState.FAILED
 
     # 4. Lock was released: a new session can now be started on SN_START_FAIL
-    req2 = RemoteSessionCreate(
+    req2 = request_body(
+        RemoteSessionCreate,
         operation_id="op-fail-2",
         tenant_id=10,
         terminal_id="term-fail",
@@ -486,7 +534,7 @@ async def test_start_failure_lifecycle():
         session_type=RemoteSessionType.CONSOLE,
         auto_start=True,
     )
-    sess2 = await service.create_session(session, req2)
+    sess2 = await service.create_session(session.db, req2)
     assert sess2.status == RemoteSessionLifecycleState.ACTIVE.value
 
 
@@ -502,7 +550,8 @@ async def test_console_command_aware_graceful_stop_with_response():
     service = RemoteSessionEventService()
 
     # 1. Start console session
-    req = RemoteSessionCreate(
+    req = request_body(
+        RemoteSessionCreate,
         operation_id="op-cmd-stop-1",
         tenant_id=10,
         terminal_id="term-cmd",
@@ -510,23 +559,31 @@ async def test_console_command_aware_graceful_stop_with_response():
         session_type=RemoteSessionType.CONSOLE,
         auto_start=True,
     )
-    sess = await service.create_session(session, req)
+    sess = await service.create_session(session.db, req)
     assert sess.status == RemoteSessionLifecycleState.ACTIVE.value
 
     # 2. Command starts in flight
     ev_start = await service.start_console_command(
-        session, session_id=sess.session_id, command_id="sysinfo_cmd"
+        session.db, session_id=sess.session_id, command_id="sysinfo_cmd"
     )
     assert ev_start.event_type == RemoteSessionEventType.CONSOLE_COMMAND_STARTED
-    assert service.get_in_flight_command(sess.session_id) is not None
+    assert await service.get_in_flight_command(session.db, sess.session_id) is not None
+    with pytest.raises(ConsoleCommandForbiddenError):
+        await service.start_console_command(
+            session.db, session_id=sess.session_id, command_id="overlap"
+        )
+    service = RemoteSessionEventService()
 
     # 3. Stop task initiated asynchronously
     stop_task = asyncio.create_task(
         service.stop_session(
-            session,
+            session.db,
             sess.session_id,
-            RemoteSessionStop(
-                operation_id="op-stop-cmd-1", reason="maintenance", timeout_sec=3.0
+            request_body(
+                RemoteSessionStop,
+                operation_id="op-stop-cmd-1",
+                reason="maintenance",
+                timeout_sec=3.0,
             ),
         )
     )
@@ -538,17 +595,21 @@ async def test_console_command_aware_graceful_stop_with_response():
     # 4. Attempting to start a NEW command while stopping is FORBIDDEN!
     with pytest.raises(ConsoleCommandForbiddenError):
         await service.start_console_command(
-            session, session_id=sess.session_id, command_id="forbidden_new_cmd"
+            session.db, session_id=sess.session_id, command_id="forbidden_new_cmd"
         )
 
     # 5. In-flight command completes cleanly
     ev_comp = await service.complete_console_command(
-        session, session_id=sess.session_id, command_id="sysinfo_cmd", exit_code=0
+        session.db, session_id=sess.session_id, command_id="sysinfo_cmd", exit_code=0
     )
     assert ev_comp.event_type == RemoteSessionEventType.CONSOLE_COMMAND_COMPLETED
+    await session.commit()
+    await RemoteSessionEventService.command_committed(sess.session_id)
+    await asyncio.wait_for(asyncio.shield(stop_task), 1)
 
     # 6. Stop completes
     stopped_sess = await stop_task
+    assert stopped_sess is not None
     assert stopped_sess.status == RemoteSessionLifecycleState.CLOSED.value
     assert stopped_sess.close_reason == "maintenance"
 
@@ -575,7 +636,8 @@ async def test_console_command_aware_graceful_stop_with_timeout():
     service = RemoteSessionEventService()
 
     # 1. Start console session
-    req = RemoteSessionCreate(
+    req = request_body(
+        RemoteSessionCreate,
         operation_id="op-cmd-to-1",
         tenant_id=10,
         terminal_id="term-cmd-to",
@@ -583,26 +645,30 @@ async def test_console_command_aware_graceful_stop_with_timeout():
         session_type=RemoteSessionType.CONSOLE,
         auto_start=True,
     )
-    sess = await service.create_session(session, req)
+    sess = await service.create_session(session.db, req)
 
     # 2. In-flight command starts
     await service.start_console_command(
-        session, session_id=sess.session_id, command_id="hanging_process"
+        session.db, session_id=sess.session_id, command_id="hanging_process"
     )
 
     # 3. Stop session with short bounded timeout (0.15s)
     t0 = datetime.now(UTC)
     stopped_sess = await service.stop_session(
-        session,
+        session.db,
         sess.session_id,
-        RemoteSessionStop(
-            operation_id="op-stop-to-1", reason="timeout_stop", timeout_sec=0.15
+        request_body(
+            RemoteSessionStop,
+            operation_id="op-stop-to-1",
+            reason="timeout_stop",
+            timeout_sec=0.15,
         ),
     )
     elapsed = (datetime.now(UTC) - t0).total_seconds()
 
     # Bounded wait respected (not hanging indefinitely)
     assert 0.1 <= elapsed < 1.0
+    assert stopped_sess is not None
     assert stopped_sess.status == RemoteSessionLifecycleState.CLOSED.value
 
     # Verify command_timed_out event recorded before session_closed
@@ -626,7 +692,8 @@ async def test_video_stop_control_flow():
     service = RemoteSessionEventService()
 
     # Start video session
-    req = RemoteSessionCreate(
+    req = request_body(
+        RemoteSessionCreate,
         operation_id="op-vid-stop-1",
         tenant_id=10,
         terminal_id="term-vid-stop",
@@ -634,16 +701,21 @@ async def test_video_stop_control_flow():
         session_type=RemoteSessionType.VIDEO,
         auto_start=True,
     )
-    sess = await service.create_session(session, req)
+    sess = await service.create_session(session.db, req)
     assert sess.status == RemoteSessionLifecycleState.ACTIVE.value
     assert sess.session_type == "video"
 
     # Stop video session
     stopped = await service.stop_session(
-        session,
+        session.db,
         sess.session_id,
-        RemoteSessionStop(operation_id="op-vid-stop-req", reason="client_disconnect"),
+        request_body(
+            RemoteSessionStop,
+            operation_id="op-vid-stop-req",
+            reason="client_disconnect",
+        ),
     )
+    assert stopped is not None
     assert stopped.status == RemoteSessionLifecycleState.CLOSED.value
     assert stopped.close_reason == "client_disconnect"
 
@@ -653,7 +725,8 @@ async def test_video_stop_control_flow():
     assert RemoteSessionEventType.REMOTE_SESSION_CLOSED in ev_types
 
     # Lock is released: new console session can now start
-    req_console = RemoteSessionCreate(
+    req_console = request_body(
+        RemoteSessionCreate,
         operation_id="op-vid-stop-follow",
         tenant_id=10,
         terminal_id="term-vid-stop",
@@ -661,7 +734,7 @@ async def test_video_stop_control_flow():
         session_type=RemoteSessionType.CONSOLE,
         auto_start=True,
     )
-    new_sess = await service.create_session(session, req_console)
+    new_sess = await service.create_session(session.db, req_console)
     assert new_sess.status == RemoteSessionLifecycleState.ACTIVE.value
 
 
@@ -682,8 +755,9 @@ async def test_stop_uses_row_lock_and_replay_does_not_repeat_teardown(monkeypatc
     session = LockTrackingSession()
     service = RemoteSessionEventService()
     created = await service.create_session(
-        session,
-        RemoteSessionCreate(
+        session.db,
+        request_body(
+            RemoteSessionCreate,
             operation_id="op-stop-lock-create",
             tenant_id=10,
             terminal_id="term-stop-lock",
@@ -699,17 +773,19 @@ async def test_stop_uses_row_lock_and_replay_does_not_repeat_teardown(monkeypatc
         teardown_calls += 1
 
     monkeypatch.setattr(service, "_teardown_video_session", track_teardown)
-    stop = RemoteSessionStop(
+    stop = request_body(
+        RemoteSessionStop,
         operation_id="op-stop-lock",
         reason="user_requested",
         tenant_id=10,
         sn="SN_STOP_LOCK",
     )
 
-    first = await service.stop_session(session, created.session_id, stop)
-    replay = await service.stop_session(session, created.session_id, stop)
+    first = await service.stop_session(session.db, created.session_id, stop)
+    replay = await service.stop_session(session.db, created.session_id, stop)
 
     assert first is replay
+    assert replay is not None
     assert replay.status == RemoteSessionLifecycleState.CLOSED.value
     assert session.for_update_queries == 2
     assert teardown_calls == 1
@@ -727,8 +803,9 @@ async def test_stop_rejects_tenant_or_sn_identity_mismatch():
     session = SessionLockInMemoryAsyncSession()
     service = RemoteSessionEventService()
     created = await service.create_session(
-        session,
-        RemoteSessionCreate(
+        session.db,
+        request_body(
+            RemoteSessionCreate,
             operation_id="op-stop-identity-create",
             tenant_id=10,
             terminal_id="term-stop-identity",
@@ -739,13 +816,18 @@ async def test_stop_rejects_tenant_or_sn_identity_mismatch():
     )
 
     for stop in (
-        RemoteSessionStop(
-            operation_id="op-wrong-tenant", tenant_id=11, sn="SN_STOP_IDENTITY"
+        request_body(
+            RemoteSessionStop,
+            operation_id="op-wrong-tenant",
+            tenant_id=11,
+            sn="SN_STOP_IDENTITY",
         ),
-        RemoteSessionStop(operation_id="op-wrong-sn", tenant_id=10, sn="SN_OTHER"),
+        request_body(
+            RemoteSessionStop, operation_id="op-wrong-sn", tenant_id=10, sn="SN_OTHER"
+        ),
     ):
         with pytest.raises(Exception) as exc_info:
-            await service.stop_session(session, created.session_id, stop)
+            await service.stop_session(session.db, created.session_id, stop)
         assert getattr(exc_info.value, "code", None) == "session_identity_mismatch"
 
     assert created.status == RemoteSessionLifecycleState.ACTIVE.value
@@ -760,8 +842,9 @@ async def test_stop_teardown_failure_is_durable_and_retryable(monkeypatch):
     session = SessionLockInMemoryAsyncSession()
     first_service = RemoteSessionEventService()
     created = await first_service.create_session(
-        session,
-        RemoteSessionCreate(
+        session.db,
+        request_body(
+            RemoteSessionCreate,
             operation_id="op-stop-retry-create",
             tenant_id=10,
             terminal_id="term-stop-retry",
@@ -775,7 +858,8 @@ async def test_stop_teardown_failure_is_durable_and_retryable(monkeypatch):
         raise RuntimeError("lease registry unavailable")
 
     monkeypatch.setattr(first_service, "_teardown_video_session", fail_teardown)
-    stop = RemoteSessionStop(
+    stop = request_body(
+        RemoteSessionStop,
         operation_id="op-stop-retry",
         reason="user_requested",
         tenant_id=10,
@@ -783,7 +867,7 @@ async def test_stop_teardown_failure_is_durable_and_retryable(monkeypatch):
     )
 
     with pytest.raises(Exception) as exc_info:
-        await first_service.stop_session(session, created.session_id, stop)
+        await first_service.stop_session(session.db, created.session_id, stop)
 
     assert getattr(exc_info.value, "code", None) == "stop_teardown_failed"
     assert created.status == RemoteSessionLifecycleState.STOPPING.value
@@ -800,9 +884,10 @@ async def test_stop_teardown_failure_is_durable_and_retryable(monkeypatch):
     monkeypatch.setattr(
         restarted_service, "_teardown_video_session", successful_teardown
     )
-    stopped = await restarted_service.stop_session(session, created.session_id, stop)
+    stopped = await restarted_service.stop_session(session.db, created.session_id, stop)
 
     assert stopped is created
+    assert stopped is not None
     assert stopped.status == RemoteSessionLifecycleState.CLOSED.value
     assert [event.event_type for event in session.events].count(
         RemoteSessionEventType.REMOTE_SESSION_STOP_REQUESTED
@@ -818,8 +903,9 @@ async def test_late_stop_for_closed_session_does_not_touch_new_session(monkeypat
     session = SessionLockInMemoryAsyncSession()
     service = RemoteSessionEventService()
     old_session = await service.create_session(
-        session,
-        RemoteSessionCreate(
+        session.db,
+        request_body(
+            RemoteSessionCreate,
             operation_id="op-old-create",
             tenant_id=10,
             terminal_id="term-late-stop",
@@ -829,13 +915,19 @@ async def test_late_stop_for_closed_session_does_not_touch_new_session(monkeypat
         ),
     )
     await service.stop_session(
-        session,
+        session.db,
         old_session.session_id,
-        RemoteSessionStop(operation_id="op-old-stop", tenant_id=10, sn="SN_LATE_STOP"),
+        request_body(
+            RemoteSessionStop,
+            operation_id="op-old-stop",
+            tenant_id=10,
+            sn="SN_LATE_STOP",
+        ),
     )
     new_session = await service.create_session(
-        session,
-        RemoteSessionCreate(
+        session.db,
+        request_body(
+            RemoteSessionCreate,
             operation_id="op-new-create",
             tenant_id=10,
             terminal_id="term-late-stop",
@@ -850,12 +942,18 @@ async def test_late_stop_for_closed_session_does_not_touch_new_session(monkeypat
 
     monkeypatch.setattr(service, "_teardown_video_session", unexpected_teardown)
     replay = await service.stop_session(
-        session,
+        session.db,
         old_session.session_id,
-        RemoteSessionStop(operation_id="op-late-stop", tenant_id=10, sn="SN_LATE_STOP"),
+        request_body(
+            RemoteSessionStop,
+            operation_id="op-late-stop",
+            tenant_id=10,
+            sn="SN_LATE_STOP",
+        ),
     )
 
     assert replay is old_session
+    assert replay is not None
     assert replay.status == RemoteSessionLifecycleState.CLOSED.value
     assert new_session.status == RemoteSessionLifecycleState.ACTIVE.value
 
@@ -872,32 +970,35 @@ async def test_lifecycle_transitions_ordering_and_billable_interval():
     service = RemoteSessionEventService()
 
     # Step 1: Requested
-    req = RemoteSessionCreate(
+    req = request_body(
+        RemoteSessionCreate,
         operation_id="op-life-1",
         tenant_id=10,
         terminal_id="term-life",
         sn="SN_LIFECYCLE",
         session_type=RemoteSessionType.CONSOLE,
     )
-    sess = await service.create_session(session, req)
+    sess = await service.create_session(session.db, req)
     assert sess.status == RemoteSessionLifecycleState.REQUESTED.value
     assert sess.started_at is None
     assert sess.closed_at is None
 
     # Step 2: Starting
-    await service.mark_session_starting(session, sess.session_id)
+    await service.mark_session_starting(session.db, sess.session_id)
     assert sess.status == RemoteSessionLifecycleState.STARTING.value
     assert sess.started_at is None
 
     # Step 3: Active
-    await service.mark_session_active(session, sess.session_id)
+    await service.mark_session_active(session.db, sess.session_id)
     assert sess.status == RemoteSessionLifecycleState.ACTIVE.value
     assert sess.started_at is not None
     assert sess.closed_at is None
 
     # Step 4 & 5: Stopping -> Closed via stop_session
     await service.stop_session(
-        session, sess.session_id, RemoteSessionStop(reason="normal_exit")
+        session.db,
+        sess.session_id,
+        request_body(RemoteSessionStop, reason="normal_exit"),
     )
     assert sess.status == RemoteSessionLifecycleState.CLOSED.value
     assert sess.closed_at is not None

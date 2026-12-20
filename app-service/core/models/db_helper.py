@@ -42,15 +42,18 @@ class DatabaseHelper:
             expire_on_commit=False,
         )
 
-    def split_budget(self, coordinator: bool) -> None:
+    def split_budget(self, slot: int, workers: int) -> None:
         """Rebind the preloaded factory before first use, including captured references."""
         cfg = settings.db
-        if cfg.pool_size < 2 or cfg.max_overflow < 0:
-            raise ValueError("app1 requires a finite DB budget for two roles")
+        if cfg.pool_size < workers + 1 or cfg.max_overflow < 0:
+            raise ValueError("app1 requires a finite DB budget for all workers")
 
         def share(total: int) -> int:
             reserve = (total + 2) // 3
-            return reserve if coordinator else total - reserve
+            if slot == 0:
+                return reserve
+            base, extra = divmod(total - reserve, workers)
+            return base + int(slot <= extra)
 
         self.engine = create_async_engine(
             str(cfg.url),

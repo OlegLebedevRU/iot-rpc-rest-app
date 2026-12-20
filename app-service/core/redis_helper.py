@@ -5,6 +5,9 @@ import asyncio
 from redis.asyncio import ConnectionPool, Redis
 from redis.exceptions import (
     ConnectionError as RedisConnectionError,
+)
+from redis.exceptions import RedisError
+from redis.exceptions import (
     TimeoutError as RedisTimeoutError,
 )
 
@@ -33,7 +36,7 @@ class RedisHelper:
             if self._client is not None:
                 return
             redis_url = url or str(settings.redis.url)
-            log.info("Initializing Redis connection pool for %s", redis_url)
+            log.info("Initializing Redis connection pool")
             self._pool = ConnectionPool.from_url(
                 redis_url,
                 max_connections=settings.redis.pool_size,
@@ -50,13 +53,13 @@ class RedisHelper:
             if self._client is not None:
                 try:
                     await self._client.aclose()
-                except Exception as exc:
+                except (RedisError, OSError, RuntimeError) as exc:
                     log.warning("Error closing Redis client: %s", exc)
                 self._client = None
             if self._pool is not None:
                 try:
                     await self._pool.disconnect()
-                except Exception as exc:
+                except (RedisError, OSError, RuntimeError) as exc:
                     log.warning("Error disconnecting Redis pool: %s", exc)
                 self._pool = None
 
@@ -88,8 +91,8 @@ class RedisHelper:
         except (RedisConnectionError, RedisTimeoutError) as exc:
             log.warning("Redis ping failed (connection/timeout): %s", exc)
             return False
-        except Exception as exc:
-            log.error("Redis ping unexpected error: %s", exc)
+        except (RedisError, OSError, RuntimeError) as exc:
+            log.error("Redis ping unexpected error: %s", type(exc).__name__)
             return False
 
 

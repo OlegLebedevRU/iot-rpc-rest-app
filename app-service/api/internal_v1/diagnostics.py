@@ -2,14 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from uuid import UUID
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
-from pydantic import ValidationError
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from api.internal_v1.internal_depends import Session_dep
 from core import settings
 from core.crud.device_repo import DeviceRepo
 from core.diagnostics.schemas import (
@@ -21,9 +17,18 @@ from core.diagnostics.schemas import (
     StopLogMessage,
 )
 from core.diagnostics.service import DeviceTaskDiagnosticTaskSender, DiagnosticService
-from core.diagnostics.sessions import DiagnosticSession, registry
+from core.diagnostics.sessions import (
+    ConsoleInbox,
+    DiagnosticSession,
+    DiagnosticsSessionRegistry,
+)
 from core.logging_config import setup_module_logger
 from core.remote_input.leases import lease_registry
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
+from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from api.internal_v1.internal_depends import Session_dep
 
 log = setup_module_logger(__name__, "api_internal_diagnostics.log")
 router = APIRouter(
@@ -31,17 +36,6 @@ router = APIRouter(
     tags=["Internal Diagnostics"],
     include_in_schema=False,
 )
-
-active_diagnostics_ws: dict[str, WebSocket] = {}
-
-
-async def close_diagnostics_ws_for_sn(sn: str, reason: str = "lease_revoked") -> None:
-    ws = active_diagnostics_ws.pop(sn, None)
-    if ws is not None:
-        try:
-            await ws.close(code=4409, reason=reason)
-        except Exception:
-            pass
 
 
 async def _resolve_websocket_org_id(websocket: WebSocket) -> int | None:
@@ -71,6 +65,7 @@ async def _forward_session_queue(
     websocket: WebSocket,
     session: DiagnosticSession,
     forwarders: dict[UUID, asyncio.Task] | None = None,
+    inbox: DiagnosticsSessionRegistry | None = None,
 ) -> None:
     try:
         while True:
@@ -92,12 +87,15 @@ async def _forward_session_queue(
                     websocket.send_json(message.model_dump(mode="json")),
                     timeout=min(5.0, remaining),
                 )
-                if getattr(message, "eof", False):
+                if getattr(message, "eof", False) or isinstance(
+                    message, BackendErrorMessage
+                ):
                     break
             finally:
                 session.queue.task_done()
     finally:
-        await registry.remove(session.sn, session.session_id)
+        if inbox is not None:
+            await inbox.remove(session.sn, session.session_id)
         if forwarders is not None:
             forwarders.pop(UUID(str(session.session_id)), None)
 
@@ -166,19 +164,62 @@ async def diagnostics_ws(websocket: WebSocket, sn: str, session: Session_dep) ->
         await websocket.close(code=4409, reason="lease_session_mismatch")
         return
 
-    await websocket.accept()
-    active_diagnostics_ws[sn] = websocket
-    await lease_registry.mark_ws_connected(lease.lease_id)
+    if not await lease_registry.mark_ws_connected(lease_id):
+        await websocket.close(code=4409, reason="lease_already_connected")
+        return
+    async with AsyncExitStack() as cleanup:
+        cleanup.push_async_callback(lease_registry.mark_ws_disconnected, lease_id)
+        revoked = await lease_registry.subscribe_revocation(lease_id)
+        if revoked is None:
+            await websocket.close(code=4409, reason="lease_inactive")
+            return
+        cleanup.push_async_callback(
+            lease_registry.unsubscribe_revocation, lease_id, revoked
+        )
+        inbox = ConsoleInbox(sn, lease_id)
+        listener = await inbox.listen()
+        tasks = [listener]
+        try:
+            if not revoked.empty():
+                await websocket.close(code=4409, reason="lease_inactive")
+                return
+            await websocket.accept()
+            serving = asyncio.create_task(
+                _serve_console(
+                    websocket, sn, org_id, session, lease_id, grant_expiry, inbox
+                )
+            )
+            revoked_task = asyncio.create_task(revoked.get())
+            tasks.extend([serving, revoked_task])
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if serving in done:
+                await serving
+            else:
+                await websocket.close(code=4409, reason="lease_inactive")
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
+
+async def _serve_console(
+    websocket: WebSocket,
+    sn: str,
+    org_id: int,
+    session: AsyncSession,
+    lease_id: UUID,
+    grant_expiry: int,
+    inbox: ConsoleInbox,
+) -> None:
     service = DiagnosticService(
-        registry,
+        inbox,
         DeviceTaskDiagnosticTaskSender(session=session, org_id=org_id),
     )
     forwarders: dict[UUID, asyncio.Task] = {}
 
     async def register_forwarder(diag_sess: DiagnosticSession) -> None:
         forwarders[UUID(str(diag_sess.session_id))] = asyncio.create_task(
-            _forward_session_queue(websocket, diag_sess, forwarders)
+            _forward_session_queue(websocket, diag_sess, forwarders, inbox)
         )
 
     try:
@@ -194,7 +235,7 @@ async def diagnostics_ws(websocket: WebSocket, sn: str, session: Session_dep) ->
             except TimeoutError:
                 await websocket.close(code=4401, reason="admission_expired")
                 break
-            current = await lease_registry.get(lease.lease_id)
+            current = await lease_registry.get(lease_id)
             if current is None or not current.is_active() or current.scope != "console":
                 await websocket.close(code=4409, reason="lease_inactive")
                 break
@@ -232,13 +273,15 @@ async def diagnostics_ws(websocket: WebSocket, sn: str, session: Session_dep) ->
     except WebSocketDisconnect:
         log.info("Diagnostics websocket disconnected: sn=%s org_id=%s", sn, org_id)
     finally:
-        active_diagnostics_ws.pop(sn, None)
-        await lease_registry.mark_ws_disconnected(lease.lease_id)
         active_sessions = list(forwarders.items())
         forwarders.clear()
-        for session_id, task in active_sessions:
+        for _, task in active_sessions:
             task.cancel()
-            await service.close_session(sn, session_id)
+        for session_id, _ in active_sessions:
+            try:
+                await service.close_session(sn, session_id)
+            except Exception:
+                log.exception("Failed to close diagnostics session %s", session_id)
         if active_sessions:
             await asyncio.gather(
                 *(task for _, task in active_sessions),

@@ -399,6 +399,12 @@ async def test_diagnostics_ws_disconnect_grace_and_revoke(
         query_params={"lease_id": str(lease.lease_id)},
     )
 
+    assert await lease_registry.mark_ws_connected(lease.lease_id)
+    await diagnostics_api.diagnostics_ws(
+        cast(WebSocket, websocket), "SN_DIAG_DISC", cast(AsyncSession, object())
+    )
+    assert not websocket.accepted and websocket.close_code == 4409
+    await lease_registry.mark_ws_disconnected(lease.lease_id)
     await diagnostics_api.diagnostics_ws(
         cast(WebSocket, websocket), "SN_DIAG_DISC", cast(AsyncSession, object())
     )
@@ -413,3 +419,53 @@ async def test_diagnostics_ws_disconnect_grace_and_revoke(
     expired = await lease_registry.cleanup_expired()
     assert len(expired) == 1
     assert await lease_registry.get_active("SN_DIAG_DISC") is None
+
+
+@pytest.mark.asyncio
+async def test_idle_console_closes_when_another_worker_revokes(
+    monkeypatch, gateway_key
+):
+    from unittest.mock import AsyncMock
+
+    from core.remote_input.leases import RedisLeaseRegistry
+
+    monkeypatch.setattr(
+        diagnostics_api, "_is_websocket_device_allowed", AsyncMock(return_value=True)
+    )
+    lease = await lease_registry.acquire(
+        7,
+        123,
+        "idle",
+        "operator",
+        "admin",
+        60,
+        scope="console",
+        owner_session_id="owner",
+    )
+    ws = DummyWebSocket(
+        {
+            "X-Internal-Service-Key": gateway_key,
+            "X-Console-Org": "7",
+            "X-Console-User": "operator",
+            "X-Console-Session": "owner",
+            "X-Console-Expires": str(int(datetime.now(UTC).timestamp()) + 60),
+        },
+        {"lease_id": str(lease.lease_id)},
+    )
+    ready = asyncio.Event()
+
+    async def idle() -> str:
+        ready.set()
+        return await ws.receive_queue.get()
+
+    monkeypatch.setattr(ws, "receive_text", idle)
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(
+            diagnostics_api.diagnostics_ws(
+                cast(WebSocket, ws), "idle", cast(AsyncSession, object())
+            )
+        )
+        await ready.wait()
+        await RedisLeaseRegistry().revoke(lease.lease_id, "admin_forced")
+        await task
+    assert ws.accepted and ws.close_code == 4409

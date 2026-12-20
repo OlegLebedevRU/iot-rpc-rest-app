@@ -411,3 +411,140 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
         async with engine.begin() as connection:
             await connection.execute(DropSchema(schema, cascade=True, if_exists=True))
         await engine.dispose()
+
+
+async def test_camera_observation_scopes_and_optional_telemetry(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    from api.internal_v1.devices import camera_observation, lease_registry
+    from core.models.devices import (
+        DeviceConnection,
+        DeviceGauge,
+        DeviceOrgBind,
+        DeviceTag,
+    )
+    from fastapi import HTTPException
+    from sqlalchemy import update
+    from sqlalchemy.schema import CreateTable
+
+    assert URL.endswith("/camera_runtime_test")
+    schema = "observation_" + uuid4().hex
+    engine = create_async_engine(
+        URL, execution_options={"schema_translate_map": {None: schema}}
+    )
+    active = AsyncMock(return_value=None)
+    monkeypatch.setattr(lease_registry, "get_active", active)
+    try:
+        async with async_sessionmaker(engine)() as session:
+            await session.execute(CreateSchema(schema))
+            for model in (
+                Device,
+                DeviceConnection,
+                DeviceGauge,
+                DeviceOrgBind,
+                DeviceTag,
+            ):
+                await session.execute(
+                    CreateTable(
+                        cast(Table, model.__table__), include_foreign_key_constraints=[]
+                    )
+                )
+            await session.execute(insert(Device).values(device_id=7, sn="camera"))
+            await session.execute(insert(DeviceOrgBind).values(device_id=7, org_id=9))
+            for org, device, sn in [(9, 7, "camera"), (0, 7, "camera")]:
+                with pytest.raises(HTTPException) as error:
+                    await camera_observation(session, org, device, sn)
+                assert error.value.status_code == 404
+            await session.execute(
+                insert(DeviceTag).values(device_id=7, tag="camera", value="openipc")
+            )
+            for org, device, sn in [
+                (10, 7, "camera"),
+                (9, 8, "camera"),
+                (9, 7, "other"),
+            ]:
+                with pytest.raises(HTTPException) as error:
+                    await camera_observation(session, org, device, sn)
+                assert error.value.status_code == 404
+            active.assert_not_awaited()
+            result = await camera_observation(session, 9, 7, "camera")
+            assert (
+                not result["terminal_online"]
+                and not result["items"]
+                and not result["lease_active"]
+            )
+            await session.execute(
+                insert(DeviceConnection).values(
+                    device_id=7, app_connect=True, is_blocked=False
+                )
+            )
+            payload = {"300": [{"450": {"revision": 1}}]}
+            await session.execute(
+                insert(DeviceGauge).values(device_id=7, type="84", gauges=payload)
+            )
+            active.return_value = Mock(is_active=Mock(return_value=True))
+            result = await camera_observation(session, 9, 7, "camera")
+            assert result["terminal_online"] and result["lease_active"]
+            assert (
+                result["items"][0]["gauges"] == payload
+                and result["items"][0]["updated_at"]
+            )
+            await session.execute(update(DeviceConnection).values(is_blocked=True))
+            await session.execute(update(DeviceGauge).values(is_deleted=True))
+            result = await camera_observation(session, 9, 7, "camera")
+            assert not result["terminal_online"] and not result["items"]
+            await session.execute(update(DeviceTag).values(is_deleted=True))
+            with pytest.raises(HTTPException):
+                await camera_observation(session, 9, 7, "camera")
+            # Closing the uncommitted transaction also drops the disposable schema.
+    finally:
+        await engine.dispose()
+
+
+async def test_console_command_recovered_from_committed_events():
+    from datetime import UTC, datetime
+
+    from core.models.remote_sessions import RemoteSessionEvent
+    from core.schemas.remote_sessions import RemoteSessionEventType as Kind
+    from core.services.remote_session_event_service import RemoteSessionEventService
+
+    assert URL.endswith("/camera_runtime_test")
+    schema = "console_" + uuid4().hex
+    engine = create_async_engine(
+        URL, execution_options={"schema_translate_map": {None: schema}}
+    )
+    factory = async_sessionmaker(engine)
+    table = cast(Table, RemoteSessionEvent.__table__)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(CreateSchema(schema))
+            await conn.run_sync(table.create)
+        async with factory() as writer, factory() as reader:
+
+            async def record(command, kind):
+                await writer.execute(
+                    insert(table).values(
+                        event_id=uuid4().hex,
+                        occurred_at=datetime.now(UTC),
+                        sn="test",
+                        session_id="console",
+                        event_type=kind,
+                        payload={"command_id": command},
+                    )
+                )
+                await writer.commit()
+
+            query = RemoteSessionEventService.get_in_flight_command
+            await record("old", Kind.CONSOLE_COMMAND_STARTED)
+            await record("old", Kind.CONSOLE_COMMAND_TIMED_OUT)
+            await record("current", Kind.CONSOLE_COMMAND_STARTED)
+            await record("old", Kind.CONSOLE_COMMAND_COMPLETED)
+            command = await query(reader, "console")
+            assert command and command.payload["command_id"] == "current"
+            assert await query(reader, "another") is None
+            await record("current", Kind.CONSOLE_COMMAND_COMPLETED)
+            assert await query(reader, "console") is None
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(DropSchema(schema, cascade=True, if_exists=True))
+        await engine.dispose()

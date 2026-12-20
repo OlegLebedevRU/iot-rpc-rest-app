@@ -644,7 +644,6 @@ class RemoteInputService:
 
         await self.leases.revoke(lease_id, reason="released")
         await self.pending.cancel_for_lease(lease_id, reason="released")
-        await self.limiter.cleanup_lease(lease_id)
 
         log_audit(
             "lease_released",
@@ -668,7 +667,6 @@ class RemoteInputService:
         )
         for lse in revoked:
             await self.pending.cancel_for_lease(lse.lease_id, reason="owner_logout")
-            await self.limiter.cleanup_lease(lse.lease_id)
             log_audit(
                 "lease_released_by_owner",
                 lease_id=lse.lease_id,
