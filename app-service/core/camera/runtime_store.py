@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import cast
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 
 from core.camera.authority_state import load_state
 from core.models.camera_authority import CameraAuthority
@@ -34,7 +34,7 @@ class AuthorityStore:
             yield row, now
             # JSONB is assigned a new object so nested edits are always persisted.
             if row.state != original:
-                row.state = load_state(row.state)
+                row.state = load_state(row.state, detached=True)
 
     async def get(self, sn: str) -> dict:
         async with self.sessions() as session:
@@ -43,7 +43,25 @@ class AuthorityStore:
             )
             if state is None:
                 raise ValueError("camera_authority_not_provisioned")
-            return load_state(state)
+            return load_state(state, detached=True)
+
+    async def poll(self, sn: str, key: str, *, ack: bool) -> dict | None:
+        """Return no payload while pending. Revalidate the full row before use."""
+        state = CameraAuthority.state
+        if ack:
+            receipt = state["commands"][key]
+            # A missing receipt is retirement, not a pending ACK.
+            pending = receipt.is_not(None) & receipt["ack"].astext.is_(None)
+        else:
+            pending = state["results"][key].is_(None)
+        query = select(case((pending, None), else_=state)).where(
+            CameraAuthority.sn == sn
+        )
+        async with self.sessions() as session:
+            row = (await session.execute(query)).one_or_none()
+            if row is None:
+                raise ValueError("camera_authority_not_provisioned")
+            return None if row[0] is None else load_state(row[0], detached=True)
 
     async def candidates(self) -> list[str]:
         async with self.sessions() as session:

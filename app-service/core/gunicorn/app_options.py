@@ -19,6 +19,6 @@ def get_app_options(
         "worker_class": "uvicorn.workers.UvicornWorker",
         "keepalive": 5,
         "graceful_timeout": 15,
-        "max_requests": 1000,
-        "max_requests_jitter": 100,
+        # One worker owns live subscriptions. Request volume must not recycle it.
+        "max_requests": 0,
     }

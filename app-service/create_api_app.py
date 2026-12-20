@@ -200,7 +200,6 @@ async def _periodic_device_reconciliation_job() -> None:
 
 async def _remote_input_cleanup_loop() -> None:
     """Periodic cleanup of expired remote input leases and pending commands."""
-    from core.camera.control import camera_control
     from core.remote_input.leases import lease_registry
     from core.remote_input.pending import pending_registry
     from core.remote_input.publisher import send_ctl_command
@@ -212,7 +211,6 @@ async def _remote_input_cleanup_loop() -> None:
             await asyncio.sleep(1.0)
             await lease_registry.cleanup_expired()
             await video_control.cleanup(remote_input_service, send_ctl_command)
-            await camera_control.cleanup(remote_input_service, send_ctl_command)
             await pending_registry.expire()
 
 
@@ -246,6 +244,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         portal_changes.publish_stream,
         inventory_delivery_loop,
     ]
+    if settings.camera.monotonic_runtime_enabled:
+        from core.camera.changes import listen
+
+        workers.append(listen)
     if settings.faststream.topology_watchdog_enabled:
         workers.append(_rmq_topology_watchdog)
     tasks = [asyncio.create_task(worker()) for worker in workers]

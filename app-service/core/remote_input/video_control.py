@@ -11,6 +11,7 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 from uuid import UUID, uuid4
 
@@ -50,6 +51,20 @@ def reject(code: str, status: int = 409) -> NoReturn:
     raise HTTPException(status_code=status, detail={"code": code})
 
 
+@lru_cache(maxsize=128)
+def _check_video_field(field: str, raw: str) -> None:
+    """Only reuse structural validation of identical, bounded JSON fragments."""
+    payload = json.loads(raw)
+    if field == "capability":
+        wire.Capabilities.model_validate(payload)
+    elif field == "stream":
+        wire.Start.model_validate(payload)
+    else:
+        from core.camera.native_contract import validate_media
+
+        validate_media("media_start", payload)
+
+
 class VideoStore:
     """One transactional document/SN: capability, pending query and publisher epoch."""
 
@@ -78,17 +93,23 @@ class VideoStore:
         document = json.loads(raw) if raw else {}
         if not isinstance(document, dict):
             reject("invalid_payload", 400)
-        if document.get("capability") is not None:
-            wire.Capabilities.model_validate(document["capability"])
-        state = document.get("stream")
-        if state is not None:
-            if state.get("version") != 2 or "descriptor" not in state.get("start", {}):
+        for field in ("capability", "stream", "camera_stream"):
+            value = document.get(field)
+            if value is None:
+                continue
+            if field == "stream" and (
+                value.get("version") != 2 or "descriptor" not in value.get("start", {})
+            ):
                 reject("invalid_payload", 400)
-            wire.Start.model_validate(state["start"])
-        if document.get("camera_stream") is not None:
-            from core.camera.native_contract import validate_media
-
-            validate_media("media_start", document["camera_stream"]["start"])
+            fragment = value if field == "capability" else value["start"]
+            encoded = json.dumps(fragment, separators=(",", ":"))
+            # Never keep large records, live leases, or mutable objects in the cache.
+            check = (
+                _check_video_field
+                if len(encoded) <= 32768
+                else _check_video_field.__wrapped__
+            )
+            check(field, encoded)
         return document
 
     async def change(
@@ -123,7 +144,8 @@ class VideoStore:
                     if guard is not None:
                         await guard(pipe, doc)
                     result = apply(doc)
-                    if json.dumps(doc, separators=(",", ":")) == before:
+                    encoded = json.dumps(doc, separators=(",", ":"))
+                    if encoded == before:
                         return result
                     state = doc.get("stream", {})
                     deadline = state.get("start", {}).get("lease_expires_at_ms", 0)
@@ -142,7 +164,7 @@ class VideoStore:
                             ("operation", start["operation_id"]),
                         ):
                             pipe.expire(f"{key}:{kind}:{value}", ttl)
-                    pipe.set(key, json.dumps(doc, separators=(",", ":")), ex=ttl)
+                    pipe.set(key, encoded, ex=ttl)
                     await pipe.execute()
                     return result
                 except WatchError:
@@ -333,11 +355,32 @@ class VideoControl:
         return True
 
     async def cleanup(self, service: Any, send: Any) -> None:
-        # Do not discover expiry through active lease keys: those expire first.
-        async for key in self.store.client.scan_iter(match="l4d:video:v2:*"):
-            sn = key.removeprefix("l4d:video:v2:")
-            if ":" not in sn:
-                await self.reconcile(sn, service, send)
+        from core.camera.control import camera_control
+
+        # Lease keys expire first. Discover candidates from video documents once.
+        # This snapshot grants no authority: reconcile re-reads under WATCH.
+        client = self.store.client
+        prefix = self.store.key("")
+        cursor = 0
+        while True:
+            cursor, batch = await client.scan(cursor, match=prefix + "*", count=64)
+            keys = [
+                key
+                for key in cast(list[str], batch)
+                if ":" not in key.removeprefix(prefix)
+            ]
+            if keys:
+                for key, raw in zip(keys, await client.mget(keys), strict=True):
+                    if raw is None:
+                        continue
+                    sn = key.removeprefix(prefix)
+                    doc = json.loads(raw)
+                    if (doc.get("stream") or {}).get("state") in LIVE:
+                        await self.reconcile(sn, service, send)
+                    if (doc.get("camera_stream") or {}).get("state") in LIVE:
+                        await camera_control.reconcile(sn, service, send)
+            if not cursor:
+                break
 
     @asynccontextmanager
     async def legacy_start(self, lease: Any, mode: str, source: str, profile: str):

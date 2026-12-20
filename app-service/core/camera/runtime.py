@@ -11,6 +11,7 @@ from datetime import timedelta
 from uuid import UUID, uuid4
 
 from core import worker_wake
+from core.camera import changes
 from core.camera.contract import bounded_json
 from core.camera.runtime_inbox import enqueue
 from core.camera.runtime_state import CameraMachine, increase
@@ -58,6 +59,11 @@ class CameraRuntime:
             self.due.clear()
         return self._owner
 
+    async def _poll(self, sn: str, key: str, *, ack: bool = False) -> dict | None:
+        if isinstance(self.store, AuthorityStore):
+            return await self.store.poll(sn, key, ack=ack)
+        return await self.store.get(sn)
+
     async def submit(
         self, sn: str, action: str, value: dict, timeout: float = 10
     ) -> dict | bool:
@@ -74,6 +80,8 @@ class CameraRuntime:
                 now,
                 now + timedelta(seconds=timeout),
             )
+        remote = not self.owns_issuer and isinstance(self.store, AuthorityStore)
+        event = changes.subscribe(sn) if remote else None
         if not self.owns_issuer:
             await worker_wake.notify(worker_wake.CAMERA, sn)
         began = self.monotonic()
@@ -83,12 +91,19 @@ class CameraRuntime:
                 raise ValueError("camera_issuer_clock_regressed")
             if self.owns_issuer:
                 await self.pump(sn)
-            result = (await self.store.get(sn))["results"].get(job_id)
+            if event is not None:
+                await changes.wait(event, deadline - self.monotonic())
+                if self.monotonic() >= deadline:
+                    break
+                event = changes.subscribe(sn)
+            state = await self._poll(sn, job_id)
+            result = state["results"].get(job_id) if state is not None else None
             if result is not None:
                 if "error" in result:
                     raise ValueError(result["error"])
                 return result["value"]
-            await asyncio.sleep(0.025)
+            if event is None:
+                await asyncio.sleep(0.025)
         raise TimeoutError("camera_runtime_job_timeout")
 
     async def pump(self, sn: str) -> None:
@@ -140,7 +155,8 @@ class CameraRuntime:
             CameraMachine(state, tick, origin[1] + tick - origin[0]).expire()
             from datetime import datetime
 
-            for _ in range(min(len(state["jobs"]), 16)):
+            batch_size = min(len(state["jobs"]), 16)
+            for _ in range(batch_size):
                 job = state["jobs"].pop(0)
                 try:
                     if datetime.fromisoformat(job["until"]) <= db_now:
@@ -171,6 +187,8 @@ class CameraRuntime:
             deadlines.extend(entry["deadline"] for entry in state["outbox"])
             self.due[sn] = min([tick + 4000, *deadlines])
             needs_flush = bool(state["outbox"])
+        if batch_size and isinstance(self.store, AuthorityStore):
+            await changes.notify(sn)
         if needs_flush:
             await self.flush(sn)
 
@@ -270,7 +288,7 @@ class CameraRuntime:
             )
         result = await self.submit(identity["sn"], action, value)
         if not isinstance(result, dict):
-            raise ValueError("camera_command_invalid")  # noqa: TRY004 - Domain error contract.
+            raise ValueError("camera_command_invalid")  # noqa: TRY004
         return CameraRuntimeCommand(result)
 
     async def release(self, command: CameraRuntimeCommand) -> None:
@@ -305,18 +323,26 @@ class CameraRuntime:
         while self.monotonic() < deadline:
             if self.monotonic() < began:
                 raise ValueError("camera_issuer_clock_regressed")
-            state = await self.store.get(command.root["sn"])
-            receipt = state["commands"].get(str(command.command_id))
-            if receipt is None:
-                raise ValueError("camera_command_retired")
-            ack = receipt.get("ack")
+            sn = command.root["sn"]
+            event = changes.subscribe(sn)
+            key = str(command.command_id)
+            state = await self._poll(sn, key, ack=True)
+            ack = None
+            if state is not None:
+                receipt = state["commands"].get(key)
+                if receipt is None:
+                    raise ValueError("camera_command_retired")
+                ack = receipt.get("ack")
             if ack:
                 return PendingResult(
                     result=ack.get("result", "nack"),
                     stream_instance_id=UUID(ack["stream_instance_id"]),
                     expires_at_ms=command.expires_at_ms,
                 )
-            await asyncio.sleep(0.025)
+            if isinstance(self.store, AuthorityStore):
+                await changes.wait(event, deadline - self.monotonic())
+            else:
+                await asyncio.sleep(0.025)
         raise TimeoutError("camera_ack_timeout")
 
     @staticmethod
@@ -397,7 +423,7 @@ class CameraRuntime:
         await topic_publisher.publish(
             routing_key=f"{settings.rmq.prefix_srv}.{sn}.{settings.rmq.suffix_control}",
             message=message,
-            correlation_id=UUID(correlation),  # pyright: ignore[reportArgumentType] -- pinned UUID wire contract
+            correlation_id=UUID(correlation),  # pyright: ignore[reportArgumentType]
             # RabbitMQ maps AMQP persistent delivery to MQTT QoS1. aio-pika's
             # numeric expiration is seconds; retain the original remaining ms.
             persist=True,

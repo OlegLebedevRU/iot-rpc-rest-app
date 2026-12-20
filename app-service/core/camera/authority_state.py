@@ -8,6 +8,8 @@ from datetime import datetime
 from functools import lru_cache
 from uuid import UUID
 
+import orjson
+
 from core.camera.contract import bounded_json, validate_definition
 from core.camera.native_contract import (
     SELECTED,
@@ -16,8 +18,8 @@ from core.camera.native_contract import (
     SELECTED5,
     modern_selection,
     observation_validator,
-    validate11,
     validate3,
+    validate11,
 )
 from core.camera.runtime_state import initial_state
 from core.camera.runtime_wire import MAX_COUNTER, digest, validate, validator
@@ -25,13 +27,15 @@ from core.camera.runtime_wire import MAX_COUNTER, digest, validate, validator
 OPTIONAL = {"epoch", "last_tick", "completed", "completed_hello"}
 
 
+@lru_cache(maxsize=1024)
+def _canonical_uuid4(value: str) -> bool:
+    parsed = UUID(value)
+    return parsed.version == 4 and str(parsed) == value
+
+
 def uuid4(value) -> bool:
     try:
-        return (
-            isinstance(value, str)
-            and str(UUID(value)) == value
-            and UUID(value).version == 4
-        )
+        return isinstance(value, str) and len(value) == 36 and _canonical_uuid4(value)
     except ValueError, TypeError, AttributeError:
         return False
 
@@ -41,12 +45,12 @@ def number(value, maximum=MAX_COUNTER) -> bool:
 
 
 @lru_cache(maxsize=256)
-def checked_wire(raw: str) -> None:
+def checked_wire(raw: bytes) -> None:
     validate(json.loads(raw))
 
 
 def wire(value) -> None:
-    checked_wire(json.dumps(value, sort_keys=True, separators=(",", ":")))
+    checked_wire(orjson.dumps(value, option=orjson.OPT_SORT_KEYS))
 
 
 @lru_cache(maxsize=64)
@@ -109,7 +113,7 @@ def checked_configuration(raw: str) -> None:
         raise ValueError("configuration_digest")
 
 
-def load_state(value: dict) -> dict:
+def load_state(value: dict, *, detached: bool = False) -> dict:
     """Upgrade only a complete v1 record. Preserve every authority value verbatim."""
     try:
         bounded_json(value, 8 * 1024 * 1024, 20)
@@ -203,6 +207,7 @@ def load_state(value: dict) -> dict:
                 command = item["query" if name == "ready" else "start"]
                 if (
                     not value["enrolled"]
+                    or value["configured"] is None
                     or command["issuer_epoch"] != value["epoch"]
                     or command["binding"]
                     != {**value["configured"]["binding"], "boot_id": value["boot"]}
@@ -247,7 +252,9 @@ def load_state(value: dict) -> dict:
             and value["configured"].get("selection") is not None
         ):
             raise ValueError("v1_selection")
-        result = copy.deepcopy(value)
+        # A scalar JSONB read already owns its tree. Only copy shared input,
+        # notably the original ORM value kept for change detection under lock.
+        result = value if detached else copy.deepcopy(value)
         result["version"] = 2
         return result
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
