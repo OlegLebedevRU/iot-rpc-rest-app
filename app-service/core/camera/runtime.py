@@ -122,26 +122,44 @@ class CameraRuntime:
         if value.get("sn", sn) != sn:
             raise ValueError("camera_runtime_sn_mismatch")
         remote = not self.owns_issuer and isinstance(self.store, AuthorityStore)
-        if remote and action == "ack" and value.get("result") in SUCCESS:
-            recorded = await self._receipt(sn, value)
-            if recorded is not None:
-                return recorded
-        async with self.store.locked(sn) as (row, now):
-            # Check ownership under the same row lock as enqueue. No second
-            # read and validation of the live document for every ACK.
-            if (
-                action == "ack"
-                and value["command_id"] not in row.state["command_order"]
-            ):
+        direct = remote and action == "ack" and value.get("result") in SUCCESS
+        event = None
+        lock = (
+            self.store.locked(sn, ack_id=value["command_id"])
+            if direct
+            else self.store.locked(sn)
+        )
+        async with lock as (row, now):
+            state = row.state
+            if action == "ack" and value["command_id"] not in state["command_order"]:
                 return False
-            job_id = enqueue(
-                row.state,
-                action,
-                copy.deepcopy(value),
-                now,
-                now + timedelta(seconds=timeout),
-            )
-        event = changes.subscribe(sn) if remote else None
+            # Decide and enqueue under one fence. Do not jump queued work,
+            # accept held messages or let a client apply rejection side effects.
+            if (
+                direct
+                and row.owner
+                and row.owner_until
+                and row.owner_until > now
+                and state["enrolled"]
+                and not state["jobs"]
+                and not state["outbox"]
+            ):
+                if not record_ack(state, value):
+                    return False
+                job_id = None
+            else:
+                job_id = enqueue(
+                    state,
+                    action,
+                    copy.deepcopy(value),
+                    now,
+                    now + timedelta(seconds=timeout),
+                )
+                # Subscribe before commit: a concurrent issuer may already be awake.
+                event = changes.subscribe(sn) if remote else None
+        if job_id is None:
+            await changes.notify(sn)
+            return True
         if not self.owns_issuer:
             await worker_wake.notify(worker_wake.CAMERA, sn)
         began = self.monotonic()
@@ -165,26 +183,6 @@ class CameraRuntime:
             if event is None:
                 await asyncio.sleep(0.025)
         raise TimeoutError("camera_runtime_job_timeout")
-
-    async def _receipt(self, sn: str, value: dict) -> bool | None:
-        # Never jump the issuer queue or acknowledge a held/unconfirmed command.
-        # Loss of ownership and negative outcomes require an issuer decision.
-        key = value["command_id"]
-        async with self.store.locked(sn, ack_id=key) as (row, now):
-            state = row.state
-            if (
-                not row.owner
-                or not row.owner_until
-                or row.owner_until <= now
-                or not state["enrolled"]
-                or state["jobs"]
-                or state["outbox"]
-            ):
-                return None
-            if not record_ack(state, value):
-                return False
-        await changes.notify(sn)
-        return True
 
     async def pump(self, sn: str) -> None:
         if not self.owns_issuer:

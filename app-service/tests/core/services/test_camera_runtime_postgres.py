@@ -385,11 +385,26 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
         assert not await runtime.accept_ack(sn, {**ack, "lease_id": str(uuid4())})
         received = await store.poll(sn, key, ack=True)
         assert received and received["commands"][key]["ack"] == ack
-        async with store.locked(sn) as (row, _):
-            for _ in range(65):
-                job = str(uuid4())
-                row.state["results"][job] = {"value": True}
-                remember(row.state, "result", job)
+        from sqlalchemy import event
+
+        statements = []
+
+        def capture(conn, cursor, statement, params, context, many):
+            if "tb_camera_history" in statement:
+                statements.append(statement)
+
+        event.listen(engine.sync_engine, "before_cursor_execute", capture)
+        try:
+            async with store.locked(sn) as (row, _):
+                for _ in range(65):
+                    job = str(uuid4())
+                    row.state["results"][job] = {"value": True}
+                    remember(row.state, "result", job)
+            assert len(statements) == 1
+            assert "DELETE FROM" in statements[0] and "INSERT INTO" in statements[0]
+            assert await store.poll(sn, key, ack=True)
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", capture)
         async with sessions() as session:
             assert (
                 await session.scalar(

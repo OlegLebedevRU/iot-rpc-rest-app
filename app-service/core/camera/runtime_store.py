@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -62,35 +62,38 @@ async def persist(
     session: AsyncSession, sn: str, original: dict, state: dict, legacy: bool
 ) -> dict:
     rows = []
+    retired = []
     for kind, order in HISTORY.items():
         old = set(original[order]) if not legacy else set()
         current = set(state[order])
         missing = current - old - state[kind].keys()
         if missing:
             raise ValueError("camera_history_missing")
-        if retired := old - current:
-            await session.execute(
-                delete(CameraHistory).where(
-                    CameraHistory.sn == sn,
-                    CameraHistory.kind == kind,
-                    CameraHistory.key.in_(retired),
-                )
-            )
+        retired.extend((kind, key) for key in old - current)
         for key, payload in state[kind].items():
             if legacy or original[kind].get(key) != payload:
                 rows.append({"sn": sn, "kind": kind, "key": key, "payload": payload})
+    # Eviction and upsert touch disjoint keys under the same authority lock.
+    # A full pair of rings still needs only one history write round trip.
+    trim = (
+        delete(CameraHistory).where(
+            CameraHistory.sn == sn,
+            tuple_(CameraHistory.kind, CameraHistory.key).in_(retired),
+        )
+        if retired
+        else None
+    )
     if rows:
         stmt = insert(CameraHistory).values(rows)
-        await session.execute(
-            stmt.on_conflict_do_update(
-                index_elements=[
-                    CameraHistory.sn,
-                    CameraHistory.kind,
-                    CameraHistory.key,
-                ],
-                set_={"payload": stmt.excluded.payload},
-            )
+        upsert = stmt.on_conflict_do_update(
+            index_elements=[CameraHistory.sn, CameraHistory.kind, CameraHistory.key],
+            set_={"payload": stmt.excluded.payload},
         )
+        await session.execute(
+            upsert.add_cte(trim.cte()) if trim is not None else upsert
+        )
+    elif trim is not None:
+        await session.execute(trim.execution_options(synchronize_session=False))
     return {**{k: v for k, v in state.items() if k not in HISTORY}, "version": 3}
 
 
