@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import socket
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -16,6 +15,7 @@ async def assert_web_recycles_while_issuer_survives(runtime, store, sn):
     before = await store.get(sn)
     owner = runtime.owner
     clocks = dict(runtime.clocks)
+    tick = runtime.last_ticks[sn]
     stop = asyncio.Event()
 
     async def pump():
@@ -33,36 +33,31 @@ async def assert_web_recycles_while_issuer_survives(runtime, store, sn):
             '    await send({"type":"http.response.body","body":body})\n',
             encoding="utf-8",
         )
-        with (
-            socket.socket() as listener,
-            open(Path(directory, "worker.log"), "w+") as log,
-        ):
+        with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen(128)
             port = listener.getsockname()[1]
-            proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "gunicorn",
-                    "isolated_app:app",
-                    "--bind",
-                    f"fd://{listener.fileno()}",
-                    "--workers",
-                    "1",
-                    "--worker-class",
-                    "uvicorn.workers.UvicornWorker",
-                    "--max-requests",
-                    "1000",
-                    "--max-requests-jitter",
-                    "100",
-                    "--log-level",
-                    "warning",
-                ],
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "gunicorn",
+                "isolated_app:app",
+                "--bind",
+                f"fd://{listener.fileno()}",
+                "--workers",
+                "1",
+                "--worker-class",
+                "uvicorn.workers.UvicornWorker",
+                "--max-requests",
+                "1000",
+                "--max-requests-jitter",
+                "100",
+                "--log-level",
+                "warning",
                 cwd=directory,
                 pass_fds=(listener.fileno(),),
-                stdout=log,
-                stderr=log,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
                 start_new_session=True,
             )
             task = asyncio.create_task(pump())
@@ -86,7 +81,10 @@ async def assert_web_recycles_while_issuer_survives(runtime, store, sn):
                 assert runtime.owner == owner and runtime.clocks == clocks
                 for key in ("epoch", "generation", "active", "counter", "enrolled"):
                     assert after[key] == before[key], key
-                assert after["last_tick"] > before["last_tick"]
+                # Idle ticks stay in the issuer process. Rewriting the whole
+                # JSONB document on every heartbeat would defeat this invariant.
+                assert runtime.last_ticks[sn] > tick
+                assert after["last_tick"] == before["last_tick"]
                 print(
                     json.dumps(
                         {
@@ -99,9 +97,12 @@ async def assert_web_recycles_while_issuer_survives(runtime, store, sn):
                 )
             finally:
                 stop.set()
-                await task
                 # Only our own process group, never an existing Gunicorn/service.
                 import signal
 
-                os.killpg(proc.pid, signal.SIGTERM)
-                await asyncio.to_thread(proc.wait, 15)
+                try:
+                    await task
+                finally:
+                    if proc.returncode is None:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    await asyncio.wait_for(proc.wait(), 15)
