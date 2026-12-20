@@ -7,9 +7,9 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
-from core.camera.quality_contract import CameraQualityReport, QualityRequest, REVISION
-from core.camera.runtime import camera_runtime
+from core.camera.quality_contract import REVISION, CameraQualityReport, QualityRequest
 from core.camera.quality_policy import quality_enabled
+from core.camera.runtime import camera_runtime
 from core.remote_input.runtime_quality import original_writer
 from core.remote_input.video_control import now_ms, video_control
 
@@ -75,8 +75,12 @@ class CameraQuality:
         return await video_control.store.change(sn, accept)
 
     async def get(self, sn: str, stream: str) -> dict:
+        return self.snapshot(await video_control.store.get(sn), stream)
+
+    @staticmethod
+    def snapshot(doc: dict, stream: str) -> dict:
         try:
-            record = running(await video_control.store.get(sn), stream)
+            record = running(doc, stream)
         except HTTPException:
             return {"available": False}
         report = record.get("quality_report") or {}
@@ -98,7 +102,7 @@ class CameraQuality:
         return {
             "available": True,
             "quality_revision": REVISION,
-            "report_age_ms": max(0, now_ms() - report["received_ms"]),
+            "report_age_ms": age,
             "report": report,
             "pending": record.get("quality_pending"),
             "initial_bitrate_kbps": record.get("quality_initial_kbps"),
@@ -146,7 +150,8 @@ class CameraQuality:
             if record["start"]["lease_id"] != str(lease_id):
                 raise HTTPException(409, {"code": "lease_mismatch"})
             if (
-                not original_writer(
+                current is None
+                or not original_writer(
                     record, current, org, user, session, body.writer_key
                 )
                 or current.scope != "stream"

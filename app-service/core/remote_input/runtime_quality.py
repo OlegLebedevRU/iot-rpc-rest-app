@@ -200,7 +200,10 @@ class RuntimeQuality:
         return await video_control.store.change(sn, accept)
 
     async def get(self, sn: str, stream: str) -> dict[str, Any]:
-        doc = await video_control.store.get(sn)
+        return self.snapshot(await video_control.store.get(sn), stream)
+
+    @staticmethod
+    def snapshot(doc: dict, stream: str) -> dict[str, Any]:
         try:
             start = desktop_record(doc, stream)
         except HTTPException:

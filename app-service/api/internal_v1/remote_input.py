@@ -247,12 +247,7 @@ async def get_device_status(
     lease = await _state_owner(result.lease.lease_id, org_id, request)
     if lease.sn != sn:
         raise HTTPException(409, "lease_mismatch")
-    try:
-        video = await _read_video_state(lease, request)
-    except HTTPException as exc:
-        if exc.status_code != 404 or exc.detail != "video_state_not_found":
-            raise
-        video = None
+    video = await _optional_video_state(lease, request)
     return StatusWithVideo(**result.model_dump(), video_state=video)
 
 
@@ -353,17 +348,16 @@ async def keepalive_lease(
     )
     if not include_video or not result.stream_instance_id or result.scope == "view":
         return result
-    try:
-        combined = include_video_lease and request.headers.get(
-            "X-L4-Camera-Contract"
-        ) in (MEDIA12, MEDIA13, MEDIA14)
-        if combined:
-            require_camera_runtime_headers(request)
-        lease = await _state_owner(lease_id, org_id, request, exact=combined)
-        video = await _read_video_state(lease, request)
-    except HTTPException as exc:
-        if exc.status_code != 404:
-            raise
+    combined = include_video_lease and request.headers.get("X-L4-Camera-Contract") in (
+        MEDIA12,
+        MEDIA13,
+        MEDIA14,
+    )
+    if combined:
+        require_camera_runtime_headers(request)
+    lease = await _state_owner(lease_id, org_id, request, exact=combined)
+    video = await _optional_video_state(lease, request)
+    if video is None:
         return result
     authority = None
     if combined and isinstance(video, CameraStateView12):
@@ -569,18 +563,7 @@ async def get_video_capability(
                 selected_headers(request.headers)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
-            return await camera_capability(
-                session,
-                device_id,
-                authorized_sn=sn,
-                native=True,
-                media_version=3 if revision in (MEDIA12, MEDIA13, MEDIA14) else 2,
-                **(
-                    {"camera_revision": revision}
-                    if revision in (MEDIA13, MEDIA14)
-                    else {}
-                ),
-            )
+            return await _camera_view(session, device_id, sn, revision)
         if (
             revision != REVISION
             or request.headers.get("X-L4-Camera-Cadence") is not None
@@ -613,11 +596,14 @@ async def get_video_quality(
 
     if await DeviceRepo.get_device_id(session, sn=sn, org_id=org_id) is None:
         raise HTTPException(403, "device not available for organization")
-    result = await runtime_quality.get(sn, str(stream_instance_id))
+    # Both producers share the same Redis document. Read one consistent snapshot.
+    doc = await video_control.store.get(sn)
+    stream = str(stream_instance_id)
+    result = runtime_quality.snapshot(doc, stream)
     if not result.get("available"):
         from core.camera.quality import camera_quality
 
-        return await camera_quality.get(sn, str(stream_instance_id))
+        return camera_quality.snapshot(doc, stream)
     return result
 
 
@@ -653,15 +639,21 @@ async def post_video_quality(
     )
 
 
+class CameraStartContext(CameraLeaseView12):
+    video_state: VideoSnapshot | None
+
+
 @router.get(
-    "/lease/{lease_id}/video-lease", response_model=VideoLeaseView | CameraLeaseView12
+    "/lease/{lease_id}/video-lease",
+    response_model=CameraStartContext | CameraLeaseView12 | VideoLeaseView,
 )
 async def get_video_lease(
     lease_id: UUID,
     org_id: Internal_Org_dep,
     _: Internal_Auth_dep,
     request: Request,
-) -> VideoLeaseView | CameraLeaseView12:
+    include_video: bool = False,
+) -> VideoLeaseView:
     # A publisher context is bound to the exact caller, including superusers.
     modern = request.headers.get("X-L4-Camera-Contract") in (MEDIA12, MEDIA13, MEDIA14)
     if modern:
@@ -676,9 +668,15 @@ async def get_video_lease(
     )
     if modern:
         try:
-            return await _camera_lease(lease, initialize=True)
+            authority = await _camera_lease(lease, initialize=True)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from None
+        if include_video:
+            return CameraStartContext(
+                **authority.model_dump(),
+                video_state=await _optional_video_state(lease, request),
+            )
+        return authority
     return VideoLeaseView(**_lease_fields(lease), active=lease.is_active())
 
 
@@ -727,6 +725,15 @@ async def _state_owner(
         not exact and is_request_superuser(request),
         require_active=False,
     )
+
+
+async def _optional_video_state(lease: Lease, request: Request):
+    try:
+        return await _read_video_state(lease, request)
+    except HTTPException as exc:
+        if exc.status_code != 404 or exc.detail != "video_state_not_found":
+            raise
+        return None
 
 
 async def _read_video_state(lease: Lease, request: Request):
@@ -1747,38 +1754,25 @@ class CameraRuntimePrepare(BaseModel):
     physical_camera_mac: str = Field(pattern=r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
 
 
+async def _camera_view(session, device_id, sn, revision):
+    if revision not in (MEDIA11, MEDIA12, MEDIA13, MEDIA14):
+        return await camera_capability(session, device_id, authorized_sn=sn)
+    return await camera_capability(
+        session,
+        device_id,
+        authorized_sn=sn,
+        native=True,
+        media_version=2 if revision == MEDIA11 else 3,
+        **({"camera_revision": revision} if revision in (MEDIA13, MEDIA14) else {}),
+    )
+
+
 async def runtime_camera_view(sn, org_id, session, request: Request):
     device_id = await DeviceRepo.get_device_id(session, sn=sn, org_id=org_id)
     if device_id is None:
         raise HTTPException(403, "device not available for organization")
-    native = request.headers.get("X-L4-Camera-Contract") in (
-        MEDIA11,
-        MEDIA12,
-        MEDIA13,
-        MEDIA14,
-    )
-    view = await camera_capability(
-        session,
-        device_id,
-        authorized_sn=sn,
-        **(
-            {
-                "native": True,
-                "media_version": (
-                    3
-                    if request.headers.get("X-L4-Camera-Contract")
-                    in (MEDIA12, MEDIA13, MEDIA14)
-                    else 2
-                ),
-                **(
-                    {"camera_revision": request.headers.get("X-L4-Camera-Contract")}
-                    if request.headers.get("X-L4-Camera-Contract") in (MEDIA13, MEDIA14)
-                    else {}
-                ),
-            }
-            if native
-            else {}
-        ),
+    view = await _camera_view(
+        session, device_id, sn, request.headers.get("X-L4-Camera-Contract")
     )
     if not view.main_app_online or not view.fresh or not view.camera:
         raise HTTPException(409, "camera_main_app_or_gauge_not_fresh")
@@ -1885,9 +1879,10 @@ async def camera_admission_status(
     _: Internal_Auth_dep,
     session: Session_dep,
     request: Request,
+    include_camera: bool = False,
 ) -> dict:
     require_camera_runtime_headers(request)
-    await runtime_camera_view(sn, org_id, session, request)
+    view = await runtime_camera_view(sn, org_id, session, request)
     from core.camera.runtime import camera_runtime
 
     try:
@@ -1901,10 +1896,13 @@ async def camera_admission_status(
         )
         if configured and configured.get("selection") != selected:
             raise ValueError("camera_runtime_selection_mismatch")
-        return {
+        result = {
             key: state.get(key)
             for key in ("generation", "epoch", "boot", "counter", "enrolled")
         }
+        if include_camera:
+            result["camera_view"] = view.model_dump(mode="json")
+        return result
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
 
