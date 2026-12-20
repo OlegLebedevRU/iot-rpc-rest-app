@@ -84,7 +84,7 @@ async def test_postgres_fence_serialization_rollback_and_missing_state():
                 pass
     finally:
         async with engine.begin() as connection:
-            await connection.execute(DropSchema(schema, cascade=True))
+            await connection.execute(DropSchema(schema, cascade=True, if_exists=True))
         await engine.dispose()
 
 
@@ -131,6 +131,7 @@ async def test_real_migration_seeds_and_only_new_device_insert_creates_authority
                 "camera_history", history_path
             )
             assert history_spec and history_spec.loader
+            authority_module = module
             module = importlib.util.module_from_spec(history_spec)
             history_spec.loader.exec_module(module)
             await connection.run_sync(upgrade)
@@ -195,10 +196,10 @@ async def test_real_migration_seeds_and_only_new_device_insert_creates_authority
                 )
             ).scalar_one()["counter"] == 42
             with pytest.raises(RuntimeError, match="durable"):
-                module.downgrade()
+                authority_module.downgrade()
     finally:
         async with engine.begin() as connection:
-            await connection.execute(DropSchema(schema, cascade=True))
+            await connection.execute(DropSchema(schema, cascade=True, if_exists=True))
         await engine.dispose()
 
 
@@ -408,5 +409,5 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
         assert new["admission_seq"] == 43
     finally:
         async with engine.begin() as connection:
-            await connection.execute(DropSchema(schema, cascade=True))
+            await connection.execute(DropSchema(schema, cascade=True, if_exists=True))
         await engine.dispose()

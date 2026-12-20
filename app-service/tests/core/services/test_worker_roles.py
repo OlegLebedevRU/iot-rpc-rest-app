@@ -18,11 +18,18 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux Gunicorn"
 
 
 def _serve(port: int, root: Path) -> None:
+    import logging
     from unittest.mock import AsyncMock, patch
 
     import core.logging_config as logs
 
-    with patch.object(logs, "_get_log_dir", return_value=root):
+    with (
+        patch.object(logs, "_get_log_dir", return_value=root),
+        patch(
+            "logging.handlers.RotatingFileHandler",
+            side_effect=lambda *a, **kw: logging.NullHandler(),
+        ),
+    ):
         import create_api_app as api
         import run_main
         from core.remote_input.video_control import video_control
