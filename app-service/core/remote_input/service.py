@@ -335,12 +335,11 @@ class RemoteInputService:
         lease = await self.leases.get(lease_id)
         from core.camera.media_clock import camera_media_clock
 
-        raw = (
-            await camera_media_clock.client.hgetall(f"l4d:lease:{lease_id}")
-            if lease
-            else {}
-        )
-        camera3 = camera_media_clock.scoped(raw)
+        camera3 = lease.camera_scoped if lease else False
+        if camera3 is None:
+            camera3 = camera_media_clock.scoped(
+                await camera_media_clock.client.hgetall(f"l4d:lease:{lease_id}")
+            )
         if lease is None or (not camera3 and not lease.is_active()):
             raise HTTPException(status_code=404, detail="lease not found or expired")
         if camera3:

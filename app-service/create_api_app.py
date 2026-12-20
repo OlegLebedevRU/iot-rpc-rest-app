@@ -177,16 +177,26 @@ async def _periodic_device_reconciliation_job() -> None:
 
 async def _remote_input_cleanup_loop() -> None:
     """Periodic cleanup of expired leases and video state."""
-    from core.remote_input.leases import lease_registry
+    from core.remote_input.leases import RedisLeaseRegistry, lease_registry
     from core.remote_input.publisher import send_ctl_command
     from core.remote_input.service import remote_input_service
     from core.remote_input.video_control import video_control
 
+    repair_at = 0.0
+    loop = asyncio.get_running_loop()
     while True:
+        full = loop.time() >= repair_at
         with _isolated("Remote input cleanup"):
-            await asyncio.sleep(1.0)
-            await lease_registry.cleanup_expired()
-            await video_control.cleanup(remote_input_service, send_ctl_command)
+            if isinstance(lease_registry, RedisLeaseRegistry):
+                await lease_registry.cleanup_expired(full=full)
+            else:
+                await lease_registry.cleanup_expired()
+            await video_control.cleanup(
+                remote_input_service, send_ctl_command, full=full
+            )
+            if full:
+                repair_at = loop.time() + 30
+        await asyncio.sleep(1.0)
 
 
 def _schedule() -> AsyncIOScheduler:

@@ -43,7 +43,7 @@ from core.config import settings
 from core.crud.device_repo import DeviceRepo
 from core.logging_config import setup_module_logger
 from core.models import db_helper
-from core.remote_input.leases import lease_registry
+from core.remote_input.leases import Lease, lease_registry
 from core.remote_input.presence import presence_registry
 from core.remote_input.publisher import send_ctl_command
 from core.remote_input.runtime_quality import QualityRequest
@@ -293,6 +293,9 @@ async def upgrade_lease_scope(
 
 
 class LeaseWithVideo(LeaseResponse):
+    video_lease: CameraLeaseView12 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     video_state: (
         CameraStateView14
         | CameraStateView13
@@ -314,6 +317,7 @@ async def keepalive_lease(
     request: Request,
     wait_ack: bool = False,
     include_video: bool = False,
+    include_video_lease: bool = False,
 ) -> LeaseResponse | LeaseWithVideo:
     session_id = extract_caller_session_id(request)
     caller_user_id = extract_caller_user_id(request)
@@ -329,12 +333,30 @@ async def keepalive_lease(
     if not include_video or not result.stream_instance_id or result.scope == "view":
         return result
     try:
-        video = await get_video_state(lease_id, org_id, _, request)
+        combined = include_video_lease and request.headers.get(
+            "X-L4-Camera-Contract"
+        ) in (MEDIA12, MEDIA13, MEDIA14)
+        if combined:
+            require_camera_runtime_headers(request)
+        lease = await _state_owner(lease_id, org_id, request, exact=combined)
+        video = await _read_video_state(lease, request)
     except HTTPException as exc:
         if exc.status_code != 404:
             raise
         return result
-    return LeaseWithVideo(**result.model_dump(), video_state=video)
+    authority = None
+    if combined and isinstance(video, CameraStateView12):
+        if str(lease.stream_instance_id) != str(result.stream_instance_id):
+            raise HTTPException(409, "stream_mismatch")
+        try:
+            authority = await _camera_lease(lease, initialize=False)
+        except ValueError:
+            # No authority here. The consumer rechecks via GET and compensates
+            # with a scoped STOP when the fixed clock has been retired.
+            authority = None
+    return LeaseWithVideo(
+        **result.model_dump(), video_state=video, video_lease=authority
+    )
 
 
 @router.delete(
@@ -645,24 +667,30 @@ async def get_video_lease(
         extract_caller_session_id(request),
         require_active=not modern,
     )
-    extra = {}
     if modern:
-        from core.camera.media_clock import camera_media_clock
-
         try:
-            extra = (await camera_media_clock.export(lease, initialize=True)).public()
+            return await _camera_lease(lease, initialize=True)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from None
-    return (CameraLeaseView12 if modern else VideoLeaseView)(
-        **extra,
-        sn=lease.sn,
-        lease_id=str(lease.lease_id),
-        active=True if modern else lease.is_active(),
-        scope=lease.scope,
-        owner_user_id=lease.owner_user_id,
-        owner_session_id=lease.owner_session_id,
-        expires_at=lease.expires_at,
-    )
+    return VideoLeaseView(**_lease_fields(lease), active=lease.is_active())
+
+
+async def _camera_lease(lease: Lease, *, initialize: bool) -> CameraLeaseView12:
+    from core.camera.media_clock import camera_media_clock
+
+    snapshot = await camera_media_clock.export(lease, initialize=initialize)
+    return CameraLeaseView12(**_lease_fields(lease), active=True, **snapshot.public())
+
+
+def _lease_fields(lease: Lease) -> dict:
+    return {
+        "sn": lease.sn,
+        "lease_id": str(lease.lease_id),
+        "scope": lease.scope,
+        "owner_user_id": lease.owner_user_id,
+        "owner_session_id": lease.owner_session_id,
+        "expires_at": lease.expires_at,
+    }
 
 
 @router.get(
@@ -687,15 +715,27 @@ async def get_video_state(
     | CameraStateView13
     | CameraStateView14
 ):
-    lease = await video_control.authorize(
+    return await _read_video_state(
+        await _state_owner(lease_id, org_id, request), request
+    )
+
+
+async def _state_owner(
+    lease_id: UUID, org_id: int, request: Request, *, exact: bool = False
+) -> Lease:
+    return await video_control.authorize(
         remote_input_service,
         lease_id,
         org_id,
         extract_caller_user_id(request),
         extract_caller_session_id(request),
-        is_request_superuser(request),
+        not exact and is_request_superuser(request),
         require_active=False,
     )
+
+
+async def _read_video_state(lease: Lease, request: Request):
+    lease_id = lease.lease_id
     document = await video_control.store.get(lease.sn)
     camera_record = document.get("camera_stream")
     if camera_record and camera_record["start"]["lease_id"] == str(lease_id):

@@ -15,6 +15,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 from uuid import UUID, uuid4
 
+import orjson
 from fastapi import HTTPException
 from redis.exceptions import WatchError
 
@@ -32,6 +33,13 @@ SERVER_EPOCH = str(uuid4())
 _video = Signals()
 VIDEO_CHANNEL = "app1.video.changed"
 LIVE = ("starting", "running", "stopping")
+LIVE_VIDEO = "l4d:cleanup:video"
+
+
+def _live(doc: dict, field: str) -> bool:
+    return (doc.get(field) or {}).get("state") in LIVE
+
+
 DESKTOP_COLD_START_MS = 35000
 IDENTITY = (
     "lease_id",
@@ -117,7 +125,7 @@ class VideoStore:
             ):
                 reject("invalid_payload", 400)
             fragment = value if field == "capability" else value["start"]
-            encoded = json.dumps(fragment, separators=(",", ":"))
+            encoded = orjson.dumps(fragment).decode()
             # Never keep large records, live leases, or mutable objects in the cache.
             check = (
                 _check_video_field
@@ -155,11 +163,13 @@ class VideoStore:
                         reject("stale_capability")
                     raw = await pipe.get(key)
                     doc = self.decode(cast(str | None, raw))
-                    before = json.dumps(doc, separators=(",", ":"))
+                    # Compare parsed snapshots, never wire formatting. A no-op
+                    # must not extend TTL on a stopped/replaced publisher.
+                    before = orjson.dumps(doc)
                     if guard is not None:
                         await guard(pipe, doc)
                     result = apply(doc)
-                    encoded = json.dumps(doc, separators=(",", ":"))
+                    encoded = orjson.dumps(doc)
                     if encoded == before:
                         return result
                     state = doc.get("stream", {})
@@ -180,6 +190,10 @@ class VideoStore:
                         ):
                             pipe.expire(f"{key}:{kind}:{value}", ttl)
                     pipe.set(key, encoded, ex=ttl)
+                    if _live(doc, "stream") or _live(doc, "camera_stream"):
+                        pipe.sadd(LIVE_VIDEO, sn)
+                    else:
+                        pipe.srem(LIVE_VIDEO, sn)
                     if self.forward:
                         pipe.publish(VIDEO_CHANNEL, sn)
                     await pipe.execute()
@@ -372,31 +386,49 @@ class VideoControl:
             log.warning("V2 orphan STOP publication failed", exc_info=True)
         return True
 
-    async def cleanup(self, service: Any, send: Any) -> None:
+    async def cleanup(self, service: Any, send: Any, *, full: bool = True) -> None:
         from core.camera.control import camera_control
 
-        # Lease keys expire first. Discover candidates from video documents once.
-        # This snapshot grants no authority: reconcile re-reads under WATCH.
+        # The index is a hint only. Reconcile checks current authority under WATCH.
         client = self.store.client
         prefix = self.store.key("")
         cursor = 0
         while True:
-            cursor, batch = await client.scan(cursor, match=prefix + "*", count=64)
-            keys = [
-                key
-                for key in cast(list[str], batch)
-                if ":" not in key.removeprefix(prefix)
-            ]
+            if full:
+                cursor, batch = await client.scan(cursor, match=prefix + "*", count=64)
+                keys = [
+                    key
+                    for key in cast(list[str], batch)
+                    if ":" not in key.removeprefix(prefix)
+                ]
+            else:
+                cursor, members = await client.sscan(
+                    LIVE_VIDEO, cursor=cursor, count=64
+                )
+                keys = [self.store.key(sn) for sn in cast(list[str], members)]
             if keys:
                 for key, raw in zip(keys, await client.mget(keys), strict=True):
-                    if raw is None:
-                        continue
                     sn = key.removeprefix(prefix)
-                    doc = json.loads(raw)
-                    if (doc.get("stream") or {}).get("state") in LIVE:
-                        await self.reconcile(sn, service, send)
-                    if (doc.get("camera_stream") or {}).get("state") in LIVE:
-                        await camera_control.reconcile(sn, service, send)
+                    doc = orjson.loads(raw) if raw else {}
+                    desktop, camera = _live(doc, "stream"), _live(doc, "camera_stream")
+                    if desktop or camera:
+                        if full:
+                            await client.sadd(LIVE_VIDEO, sn)
+                        if desktop:
+                            await self.reconcile(sn, service, send)
+                        if camera:
+                            await camera_control.reconcile(sn, service, send)
+                    elif not full:
+                        # Expired document or stale repair. Never remove a new start.
+                        async with client.pipeline() as pipe:
+                            try:
+                                await pipe.watch(key)
+                                if await pipe.get(key) == raw:
+                                    pipe.multi()
+                                    pipe.srem(LIVE_VIDEO, sn)
+                                    await pipe.execute()
+                            except WatchError:
+                                continue
             if not cursor:
                 break
 

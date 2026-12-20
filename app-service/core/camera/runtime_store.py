@@ -6,11 +6,11 @@ import copy
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import cast
 
 from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from core.camera.authority_state import load_state
 from core.models.camera_authority import CameraAuthority, CameraHistory
@@ -19,17 +19,17 @@ from core.models.db_helper import db_helper
 HISTORY = {"commands": "command_order", "results": "result_order"}
 
 
-def project(raw: dict) -> dict:
+def project(raw: dict, receipt: tuple[str, str, dict] | None = None) -> dict:
     """v3 keeps ordered references only. Legacy documents must pass full validation."""
     if not isinstance(raw, dict) or raw.get("version") != 3:
         return load_state(raw, detached=True)
     if type(raw["version"]) is not int or HISTORY.keys() & raw.keys():
         raise ValueError("camera_authority_corrupt")
-    return load_state(
-        {**raw, "version": 2, "commands": {}, "results": {}},
-        detached=True,
-        projected=True,
-    )
+    state = {**raw, "version": 2, "commands": {}, "results": {}}
+    if receipt is not None:
+        kind, key, payload = receipt
+        state[kind][key] = payload
+    return load_state(state, detached=True, projected=True)
 
 
 async def hydrate(session: AsyncSession, sn: str, state: dict) -> None:
@@ -97,13 +97,21 @@ class AuthorityStore:
     @asynccontextmanager
     async def locked(self, sn: str) -> AsyncIterator[tuple[CameraAuthority, datetime]]:
         async with self.sessions() as session, session.begin():
-            row = await session.scalar(
+            # The outer SELECT evaluates the volatile clock after LockRows.
+            # A blocked writer must never receive the pre-lock timestamp.
+            locked = aliased(
+                CameraAuthority,
                 select(CameraAuthority)
                 .where(CameraAuthority.sn == sn)
                 .with_for_update()
+                .subquery(),
             )
-            if row is None:
+            pair = (
+                await session.execute(select(locked, func.clock_timestamp()))
+            ).one_or_none()
+            if pair is None:
                 raise ValueError("camera_authority_not_provisioned")
+            row, now = pair
             raw = row.state
             original = project(raw)
             legacy = raw["version"] != 3
@@ -112,7 +120,6 @@ class AuthorityStore:
             if original["commands"] and not legacy:
                 load_state(original, detached=True, projected=True)
             row.state = copy.deepcopy(original)
-            now = cast(datetime, await session.scalar(select(func.clock_timestamp())))
             yield row, now
             if legacy or row.state != original:
                 load_state(row.state, detached=True, projected=not legacy)
@@ -150,13 +157,11 @@ class AuthorityStore:
             if row is None:
                 raise ValueError("camera_authority_not_provisioned")
             raw, payload = row
-            state = project(raw)
-            if raw["version"] == 3:
-                if (key in state[HISTORY[kind]]) != (payload is not None):
-                    raise ValueError("camera_history_missing")
-                if payload is not None:
-                    state[kind][key] = payload
-                    load_state(state, detached=True, projected=True)
+            state = project(raw, (kind, key, payload) if payload is not None else None)
+            if raw["version"] == 3 and (key in state[HISTORY[kind]]) != (
+                payload is not None
+            ):
+                raise ValueError("camera_history_missing")
             receipt = state[kind].get(key)
             if ack:
                 return state if receipt is None or receipt.get("ack") else None

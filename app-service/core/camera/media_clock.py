@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
+from typing import cast
 from uuid import UUID, uuid4
 
 from redis.exceptions import WatchError
 
-from core.remote_input.leases import _dict_to_lease, _lease_to_dict
+from core.remote_input.leases import LEASE_DUE, _dict_to_lease, _lease_to_dict
 
 
 @lru_cache(maxsize=1)
@@ -169,9 +169,9 @@ class CameraMediaClock:
                     else:
                         a = self.anchor(raw, now)
                         remaining = min(remaining, a["deadline_mono_ms"] - now)
-                    original = copy.deepcopy(a)
+                    previous_mono = a["last_mono_ms"]
                     a["last_mono_ms"] = now
-                    renewed = _dict_to_lease(raw)
+                    renewed = _dict_to_lease(cast(dict[str, str], raw))
                     if renew_sec is not None:
                         if type(renew_sec) is not int or not 1 <= renew_sec <= 60:
                             raise ValueError("camera_media_lease_budget")
@@ -194,13 +194,25 @@ class CameraMediaClock:
                         coordinate,
                         now,
                     )
-                    if renew_sec is None and self.scoped(raw) and a == original:
+                    if renew_sec is None and self.scoped(raw) and previous_mono == now:
                         return snapshot, renewed
                     pipe.multi()
                     if renew_sec is not None:
-                        pipe.hset(key, mapping=_lease_to_dict(renewed))
+                        pipe.hset(
+                            key,
+                            mapping={
+                                "last_keepalive_at": renewed.last_keepalive_at.isoformat(),
+                                "ttl_sec": str(renew_sec),
+                                "expires_at": renewed.expires_at.isoformat(),
+                            },
+                        )
                         pipe.expire(key, renew_sec + 30)
                         pipe.expire(active, renew_sec)
+                        pipe.zadd(
+                            LEASE_DUE,
+                            {str(lease.lease_id): time.time() + renew_sec},
+                            lt=True,
+                        )
                     pipe.hset(
                         key,
                         mapping={

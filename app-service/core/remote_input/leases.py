@@ -63,6 +63,8 @@ class Lease:
     stream_state: str | None = None
     stream_profile: str = "default"
     stream_contract_version: int = 1
+    # Derived from the same Redis snapshot. Never serialized as lease authority.
+    camera_scoped: bool | None = None
 
     @property
     def issued_at(self) -> datetime:
@@ -574,11 +576,18 @@ def _dict_to_lease(
 
 def _decoded(raw, listeners=None) -> Lease:
     # RedisHelper uses decode_responses=True for every connection.
-    return _dict_to_lease(cast(dict[str, str], raw), listeners)
+    from core.camera.media_clock import camera_media_clock
+
+    lease = _dict_to_lease(cast(dict[str, str], raw), listeners)
+    lease.camera_scoped = camera_media_clock.scoped(raw)
+    return lease
 
 
 def _mapping(lease: Lease) -> dict[FieldT, EncodableT]:
     return {key: value for key, value in _lease_to_dict(lease).items()}
+
+
+LEASE_DUE = "l4d:cleanup:leases"
 
 
 class RedisLeaseRegistry:
@@ -609,6 +618,8 @@ class RedisLeaseRegistry:
                 data = _lease_to_dict(lease)
                 pipe.multi()
                 pipe.hset(key, mapping={k: data[k] for k in fields})
+                if current.ws_disconnected_at and not lease.stream_instance_id:
+                    pipe.zadd(LEASE_DUE, {str(lease.lease_id): time.time()}, lt=True)
                 await pipe.execute()
                 return True
             except WatchError:
@@ -716,6 +727,15 @@ class RedisLeaseRegistry:
                                         mapping=_mapping(existing),
                                     )
                                     pipe.expire(existing_hash_key, ttl_sec + 30)
+                                    pipe.zadd(
+                                        LEASE_DUE,
+                                        {
+                                            str(
+                                                existing.lease_id
+                                            ): existing.expires_at.timestamp()
+                                        },
+                                        lt=True,
+                                    )
                                     pipe.expire(
                                         active_key,
                                         ttl_sec
@@ -759,6 +779,11 @@ class RedisLeaseRegistry:
                     )
                     pipe.hset(lease_hash_key, mapping=_mapping(lease))
                     pipe.expire(lease_hash_key, ttl_sec + 30)
+                    pipe.zadd(
+                        LEASE_DUE,
+                        {str(lease_id): lease.expires_at.timestamp()},
+                        lt=True,
+                    )
                     await pipe.execute()
 
                     log.info(
@@ -844,6 +869,11 @@ class RedisLeaseRegistry:
                         },
                     )
                     pipe.expire(lease_hash_key, ttl_sec + 30)
+                    pipe.zadd(
+                        LEASE_DUE,
+                        {str(lease_id): lease.expires_at.timestamp()},
+                        lt=True,
+                    )
                     pipe.expire(
                         active_key,
                         ttl_sec
@@ -928,6 +958,7 @@ class RedisLeaseRegistry:
                         )
                     pipe.multi()
                     pipe.hset(key, "revoked_reason", reason)
+                    pipe.zrem(LEASE_DUE, str(lease_id))
                     pipe.expire(key, ttl)
                     if current == str(lease_id) and lease.scope != "files":
                         pipe.delete(active)
@@ -1010,19 +1041,39 @@ class RedisLeaseRegistry:
     async def get_active_by_sn(self, sn: str) -> Lease | None:
         return await self.get_active(sn)
 
-    async def cleanup_expired(self) -> list[tuple[Lease, str]]:
+    async def _due(self):
+        client = self._client
+        ids = await client.zrangebyscore(
+            LEASE_DUE, "-inf", time.time(), start=0, num=128
+        )
+        ids = cast(list[str], ids)
+        if not ids:
+            return
+        # Claim before reading. Every concurrent shortening can enqueue an
+        # earlier check, and a crash is repaired by the periodic full pass.
+        async with client.pipeline() as pipe:
+            pipe.zrem(LEASE_DUE, *ids)
+            for lid in ids:
+                pipe.hgetall(f"l4d:lease:{lid}")
+            for lid, raw in zip(ids, (await pipe.execute())[1:], strict=True):
+                if raw and raw.get("lease_id") == lid:
+                    yield _decoded(raw), raw
+
+    async def cleanup_expired(self, *, full: bool = True) -> list[tuple[Lease, str]]:
         now = datetime.now(UTC)
-        grace_sec = settings.remote_input.ws_disconnect_grace_sec
+        grace = timedelta(seconds=settings.remote_input.ws_disconnect_grace_sec)
         from core.camera.media_clock import camera_media_clock
 
         expired = []
-        async for lease, raw in self._active():
+        async for lease, raw in self._active() if full else self._due():
             if lease.revoked_reason:
                 continue
+            deadline = lease.expires_at.timestamp()
             reason = None
             if camera_media_clock.scoped(raw):
                 try:
-                    await camera_media_clock.export(lease)
+                    snapshot = await camera_media_clock.export(lease)
+                    deadline = time.time() + snapshot.media_remaining_ms / 1000
                 except ValueError:
                     reason = "expired"
             elif lease.is_expired(now):
@@ -1035,13 +1086,24 @@ class RedisLeaseRegistry:
                     lease.scope in ("stream", "input")
                     and lease.stream_instance_id is not None
                 )
-                and (now - lease.ws_disconnected_at).total_seconds() >= grace_sec
             ):
-                reason = "ws_disconnect_timeout"
+                cutoff = lease.ws_disconnected_at + grace
+                if now >= cutoff:
+                    reason = "ws_disconnect_timeout"
+                deadline = min(deadline, cutoff.timestamp())
             if reason:
                 revoked = await self.revoke(lease.lease_id, reason, observed=raw)
                 if revoked:
                     expired.append((revoked, reason))
+                    continue
+                # A concurrent write may have won the WATCH race. Recheck
+                # while the original pointer exists, never a successor.
+                if await self._client.get(f"l4d:lease:active:{lease.sn}") != str(
+                    lease.lease_id
+                ):
+                    continue
+                deadline = time.time()
+            await self._client.zadd(LEASE_DUE, {str(lease.lease_id): deadline}, lt=True)
         return expired
 
     async def subscribe_revocation(self, lease_id: UUID) -> asyncio.Queue[str] | None:
@@ -1100,6 +1162,15 @@ class RedisLeaseRegistry:
                         return False
                     disconnected_at = "" if connected else datetime.now(UTC).isoformat()
                     pipe.multi()
+                    if not connected:
+                        pipe.zadd(
+                            LEASE_DUE,
+                            {
+                                str(lease_id): time.time()
+                                + settings.remote_input.ws_disconnect_grace_sec
+                            },
+                            lt=True,
+                        )
                     pipe.hset(
                         key,
                         mapping={

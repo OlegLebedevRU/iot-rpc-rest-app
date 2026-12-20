@@ -12,7 +12,7 @@ from core.camera.runtime_state import initial_state
 from core.camera.runtime_store import AuthorityStore
 from core.models.camera_authority import CameraAuthority, CameraHistory
 from core.models.devices import Device
-from sqlalchemy import Table, insert
+from sqlalchemy import Table, func, insert, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.schema import CreateSchema, DropSchema
 
@@ -51,6 +51,18 @@ async def test_postgres_fence_serialization_rollback_and_missing_state():
             await connection.execute(
                 insert(CameraAuthority).values(sn="fixture", state=legacy)
             )
+
+        async def sample():
+            async with store.locked("fixture") as (_, now):
+                return now
+
+        async with sessions() as locker, locker.begin():
+            await locker.execute(select(CameraAuthority).with_for_update())
+            pending = asyncio.create_task(sample())
+            await asyncio.sleep(0.1)
+            assert not pending.done()
+            lower_bound = await locker.scalar(select(func.clock_timestamp()))
+        assert lower_bound is not None and await pending >= lower_bound
 
         async def advance():
             async with store.locked("fixture") as (row, _):
