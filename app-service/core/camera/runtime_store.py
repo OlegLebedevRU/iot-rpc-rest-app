@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
@@ -32,7 +32,9 @@ def project(raw: dict, receipt: tuple[str, str, dict] | None = None) -> dict:
     return load_state(state, detached=True, projected=True)
 
 
-async def hydrate(session: AsyncSession, sn: str, state: dict) -> None:
+async def hydrate(
+    session: AsyncSession, sn: str, state: dict, ack_id: str | None = None
+) -> None:
     """Only ACK and outbound ownership checks need previous command bodies."""
     ids = {
         j["value"].get("command_id")
@@ -40,6 +42,8 @@ async def hydrate(session: AsyncSession, sn: str, state: dict) -> None:
         if j["action"] == "ack" and isinstance(j["value"].get("command_id"), str)
     }
     ids.update(e["message"].get("command_id") for e in state["outbox"])
+    if ack_id is not None:
+        ids.add(ack_id)
     ids.intersection_update(state["command_order"])
     if ids:
         records = await session.execute(
@@ -95,7 +99,9 @@ class AuthorityStore:
         self.sessions = sessions or db_helper.session_factory
 
     @asynccontextmanager
-    async def locked(self, sn: str) -> AsyncIterator[tuple[CameraAuthority, datetime]]:
+    async def locked(
+        self, sn: str, *, ack_id: str | None = None
+    ) -> AsyncIterator[tuple[CameraAuthority, datetime]]:
         async with self.sessions() as session, session.begin():
             # The outer SELECT evaluates the volatile clock after LockRows.
             # A blocked writer must never receive the pre-lock timestamp.
@@ -116,7 +122,7 @@ class AuthorityStore:
             original = project(raw)
             legacy = raw["version"] != 3
             if not legacy:
-                await hydrate(session, sn, original)
+                await hydrate(session, sn, original, ack_id)
             if original["commands"] and not legacy:
                 load_state(original, detached=True, projected=True)
             row.state = copy.deepcopy(original)
@@ -175,7 +181,15 @@ class AuthorityStore:
                     or_(
                         CameraAuthority.owner.is_not(None),
                         CameraAuthority.state["configured"].astext.is_not(None),
-                    )
+                    ),
+                    or_(
+                        CameraAuthority.owner.is_(None),
+                        CameraAuthority.owner_until.is_(None),
+                        CameraAuthority.owner_until
+                        <= func.now() + timedelta(seconds=2),
+                        CameraAuthority.state["jobs"].astext.is_distinct_from("[]"),
+                        CameraAuthority.state["outbox"].astext.is_distinct_from("[]"),
+                    ),
                 )
                 .order_by(CameraAuthority.owner_until.asc().nullsfirst())
                 .limit(256)

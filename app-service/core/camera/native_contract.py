@@ -9,6 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from jsonschema import FormatChecker
+from jsonschema.protocols import Validator
 from referencing import Registry, Resource
 
 from core.camera.contract import (
@@ -109,7 +110,7 @@ def observation_validator(selection):
 
 
 @lru_cache
-def validator13(definition: str) -> StrictValidator:
+def validator13(definition: str) -> Validator:
     package = PACKAGE11.parent / "siplite-camera-v1.3"
     raw = (package / "camera.schema.json").read_bytes()
     manifest = json.loads((package / "manifest.json").read_text())
@@ -129,11 +130,38 @@ def validator13(definition: str) -> StrictValidator:
     )
 
 
-def validate13(definition: str, value: dict, limit: int = 32768) -> dict:
-    bounded_json(value, limit)
-    if not validator13(definition).is_valid(value):
-        raise ValueError("invalid_camera13_" + definition)
+@lru_cache(maxsize=128)
+def _check_static(factory, error: str, definition: str, raw: str) -> None:
+    if not factory(definition).is_valid(json.loads(raw)):
+        raise ValueError(error + definition)
+
+
+def _validate(factory, error: str, definition: str, value: dict, limit: int) -> dict:
+    raw = bounded_json(value, limit)
+    if (
+        definition
+        in (
+            "camera_observation",
+            "camera_capabilities",
+            "descriptor",
+            "camera_descriptor",
+        )
+        and len(raw) <= 32768
+    ):
+        # The schema applies to JSON values only. A tuple, for example, must
+        # not inherit the cached validation of a JSON array.
+        parsed = json.loads(raw)
+        if parsed != value:
+            raise ValueError(error + definition)
+        _check_static(factory, error, definition, raw)
+        return parsed
+    if not factory(definition).is_valid(value):
+        raise ValueError(error + definition)
     return copy.deepcopy(value)
+
+
+def validate13(definition: str, value: dict, limit: int = 32768) -> dict:
+    return _validate(validator13, "invalid_camera13_", definition, value, limit)
 
 
 def headers4() -> dict:
@@ -146,7 +174,7 @@ def headers4() -> dict:
 
 
 @lru_cache
-def validator14(definition: str) -> StrictValidator:
+def validator14(definition: str) -> Validator:
     package = PACKAGE11.parent / "siplite-camera-v1.4"
     raw = (package / "camera.schema.json").read_bytes()
     manifest = json.loads((package / "manifest.json").read_text())
@@ -167,10 +195,7 @@ def validator14(definition: str) -> StrictValidator:
 
 
 def validate14(definition: str, value: dict, limit: int = 32768) -> dict:
-    bounded_json(value, limit)
-    if not validator14(definition).is_valid(value):
-        raise ValueError("invalid_camera14_" + definition)
-    return copy.deepcopy(value)
+    return _validate(validator14, "invalid_camera14_", definition, value, limit)
 
 
 def headers5() -> dict:
@@ -191,7 +216,7 @@ def schema3() -> dict:
 
 
 @lru_cache
-def validator3(definition: str) -> StrictValidator:
+def validator3(definition: str) -> Validator:
     return StrictValidator(
         {"$defs": schema3()["$defs"], "$ref": "#/$defs/" + definition},
         format_checker=FormatChecker(),
@@ -199,10 +224,7 @@ def validator3(definition: str) -> StrictValidator:
 
 
 def validate3(definition: str, value: dict, limit: int = 32768) -> dict:
-    bounded_json(value, limit)
-    if not validator3(definition).is_valid(value):
-        raise ValueError("invalid_camera_media3_" + definition)
-    return copy.deepcopy(value)
+    return _validate(validator3, "invalid_camera_media3_", definition, value, limit)
 
 
 @lru_cache
@@ -219,7 +241,7 @@ def schema12() -> dict:
 
 
 @lru_cache
-def validator12(definition: str) -> StrictValidator:
+def validator12(definition: str) -> Validator:
     registry = Registry().with_resource(
         "urn:leo4:l4-media:3.0.0", Resource.from_contents(schema3())
     )
@@ -231,10 +253,7 @@ def validator12(definition: str) -> StrictValidator:
 
 
 def validate12(definition: str, value: dict, limit: int = 32768) -> dict:
-    bounded_json(value, limit)
-    if not validator12(definition).is_valid(value):
-        raise ValueError("invalid_camera12_" + definition)
-    return copy.deepcopy(value)
+    return _validate(validator12, "invalid_camera12_", definition, value, limit)
 
 
 def headers3() -> dict:
@@ -264,7 +283,7 @@ def schema11() -> dict:
 
 
 @lru_cache
-def validator11(definition: str) -> StrictValidator:
+def validator11(definition: str) -> Validator:
     schema = schema11()
     return StrictValidator(
         {"$defs": schema["$defs"], "$ref": "#/$defs/" + definition},
@@ -273,10 +292,7 @@ def validator11(definition: str) -> StrictValidator:
 
 
 def validate11(definition: str, value: dict, limit: int = 32768) -> dict:
-    bounded_json(value, limit)
-    if not validator11(definition).is_valid(value):
-        raise ValueError("invalid_camera11_" + definition)
-    return copy.deepcopy(value)
+    return _validate(validator11, "invalid_camera11_", definition, value, limit)
 
 
 def selected_headers(headers) -> dict:

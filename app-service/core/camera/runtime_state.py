@@ -54,6 +54,38 @@ def initial_state() -> dict:
     }
 
 
+SUCCESS = frozenset(("started", "already_running", "renewed", "accepted", "injected"))
+
+
+def record_ack(state: dict, value: dict) -> bool:
+    """Only the issuer can apply rejection side effects. Success updates one receipt."""
+    receipt = state["commands"].get(value["command_id"])
+    if receipt and receipt["message"]["type"] == "stream_quality_set":
+        return False  # Quality completion is an ordered source report.
+    if (
+        not receipt
+        or receipt["message"]["issuer_epoch"] != state["epoch"]
+        or receipt["message"]["binding"]
+        != {**state["configured"]["binding"], "boot_id": state["boot"]}
+        or any(
+            value.get(k) != receipt["message"].get(k)
+            for k in ("sn", "lease_id", "stream_instance_id")
+        )
+    ):
+        return False
+    if receipt.get("ack"):
+        return receipt["ack"] == value
+    receipt["ack"] = copy.deepcopy(value)
+    if (
+        value.get("result") not in SUCCESS
+        and state["active"]
+        and state["active"]["start"]["admission_seq"]
+        == receipt["message"]["admission_seq"]
+    ):
+        state.update(active=None, ready=None, outbox=[])
+    return True
+
+
 class CameraMachine:
     def __init__(self, state: dict, now: int, issued: int):
         self.s, self.now, self.issued = state, now, issued
@@ -115,33 +147,7 @@ class CameraMachine:
                     return True
             return value["command_id"] in self.s["command_order"]
         if action == "ack":
-            receipt = self.s["commands"].get(value["command_id"])
-            if receipt and receipt["message"]["type"] == "stream_quality_set":
-                return False  # Quality completion is an ordered source report.
-            if (
-                not receipt
-                or receipt["message"]["issuer_epoch"] != self.s["epoch"]
-                or receipt["message"]["binding"] != self.binding(self.s["boot"])
-                or any(
-                    value.get(k) != receipt["message"].get(k)
-                    for k in ("sn", "lease_id", "stream_instance_id")
-                )
-            ):
-                return False
-            if receipt.get("ack"):
-                return receipt["ack"] == value
-            receipt["ack"] = copy.deepcopy(value)
-            if (
-                self.s["active"]
-                and self.s["active"]["start"]["admission_seq"]
-                == receipt["message"]["admission_seq"]
-                and value.get("result")
-                not in ("started", "already_running", "renewed", "accepted", "injected")
-            ):
-                self.s["active"] = None
-                self.s["ready"] = None
-                self.s["outbox"] = []
-            return True
+            return record_ack(self.s, value)
         if not self.s["enrolled"]:
             raise ValueError("camera_enrollment_required")
         if action == "quality":

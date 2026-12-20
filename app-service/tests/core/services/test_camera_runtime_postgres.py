@@ -369,6 +369,17 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
             for k in ("sn", "command_id", "lease_id", "stream_instance_id")
         }
         ack["result"] = "started"
+        # Successful receipt changes only history. It cannot issue, enqueue,
+        # rebase a lease or move the owner clock in the HTTP/CTL process.
+        client = CameraRuntime(store=store, owns_issuer=False)
+        before_ack = await store.get(sn)
+        assert sn not in await store.candidates()
+        assert not await client.accept_ack(sn, {**ack, "lease_id": str(uuid4())})
+        assert await store.poll(sn, key, ack=True) is None
+        assert await client.accept_ack(sn, ack)
+        assert await client.accept_ack(sn, ack)
+        assert await store.get(sn) == before_ack
+        assert await store.poll(sn, key, ack=True)
         assert await runtime.accept_ack(sn, ack)
         assert await runtime.accept_ack(sn, ack)
         assert not await runtime.accept_ack(sn, {**ack, "lease_id": str(uuid4())})

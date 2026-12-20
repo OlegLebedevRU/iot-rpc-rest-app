@@ -1,8 +1,11 @@
 """Negotiated HTTP reader for native camera state, independent of MFT inventory."""
 
 import copy
+import json
+from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any, Literal
+from functools import lru_cache
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 from sqlalchemy import select
@@ -14,11 +17,11 @@ from core.camera.native_contract import (
     CAPABILITIES3,
     CAPABILITIES4,
     CAPABILITIES5,
+    MEDIA3,
     MEDIA11,
     MEDIA12,
     MEDIA13,
     MEDIA14,
-    MEDIA3,
     validate11,
     validate12,
     validate13,
@@ -29,9 +32,8 @@ from core.config import settings
 from core.models.devices import DeviceConnection, DeviceGauge
 
 
-class CameraCapabilityView(BaseModel):
+class _CameraView(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    camera_contract_revision: Literal["siplite-camera/1.0.0"] = REVISION
     negotiated_v2: Literal[False] = False
     video_capabilities: None = None
     camera: dict[str, Any] | None
@@ -40,16 +42,21 @@ class CameraCapabilityView(BaseModel):
     producer_adapter: dict[str, Any]
 
 
-class CameraCapabilityView11(CameraCapabilityView):
-    camera_contract_revision: Literal["siplite-camera/1.1.0"] = MEDIA11
+class CameraCapabilityView(_CameraView):
+    camera_contract_revision: Literal["siplite-camera/1.0.0"] = REVISION
+
+
+class _NativeView(_CameraView):
+    check: ClassVar[Callable[[str, dict], dict]]
     camera_observation: dict[str, Any] | None
     camera_capabilities: dict[str, Any]
 
     @model_validator(mode="after")
     def validate_native(self):
-        validate11("camera_capabilities", self.camera_capabilities)
+        check = type(self).check
+        check("camera_capabilities", self.camera_capabilities)
         if self.camera_observation is not None:
-            validate11("camera_observation", self.camera_observation)
+            check("camera_observation", self.camera_observation)
             if (
                 self.camera is None
                 or self.camera_observation["source_id"] != self.camera["camera_id"]
@@ -58,54 +65,44 @@ class CameraCapabilityView11(CameraCapabilityView):
         return self
 
 
-class CameraCapabilityView12(CameraCapabilityView11):
-    camera_contract_revision: Literal["siplite-camera/1.2.0"] = MEDIA12
+class CameraCapabilityView11(_NativeView):
+    camera_contract_revision: Literal["siplite-camera/1.1.0"] = MEDIA11
+    check = staticmethod(validate11)
+
+
+class _Media3View(_NativeView):
     contract_version: Literal[3] = 3
     media_contract_revision: Literal["l4-media/3.0.0"] = MEDIA3
 
-    @model_validator(mode="after")
-    def validate_native(self):
-        validate12("camera_capabilities", self.camera_capabilities)
-        if self.camera_observation is not None:
-            validate12("camera_observation", self.camera_observation)
-            if (
-                self.camera is None
-                or self.camera_observation["source_id"] != self.camera["camera_id"]
-            ):
-                raise ValueError("camera_observation_source_mismatch")
-        return self
+
+class CameraCapabilityView12(_Media3View):
+    camera_contract_revision: Literal["siplite-camera/1.2.0"] = MEDIA12
+    check = staticmethod(validate12)
 
 
-class CameraCapabilityView13(CameraCapabilityView12):
+class CameraCapabilityView13(_Media3View):
     camera_contract_revision: Literal["siplite-camera/1.3.0"] = MEDIA13
-
-    @model_validator(mode="after")
-    def validate_native(self):
-        validate13("camera_capabilities", self.camera_capabilities)
-        if self.camera_observation is not None:
-            validate13("camera_observation", self.camera_observation)
-            if (
-                self.camera is None
-                or self.camera_observation["source_id"] != self.camera["camera_id"]
-            ):
-                raise ValueError("camera_observation_source_mismatch")
-        return self
+    check = staticmethod(validate13)
 
 
-class CameraCapabilityView14(CameraCapabilityView12):
+class CameraCapabilityView14(_Media3View):
     camera_contract_revision: Literal["siplite-camera/1.4.0"] = MEDIA14
+    check = staticmethod(validate14)
 
-    @model_validator(mode="after")
-    def validate_native(self):
-        validate14("camera_capabilities", self.camera_capabilities)
-        if self.camera_observation is not None:
-            validate14("camera_observation", self.camera_observation)
-            if (
-                self.camera is None
-                or self.camera_observation["source_id"] != self.camera["camera_id"]
-            ):
-                raise ValueError("camera_observation_source_mismatch")
-        return self
+
+_NATIVE = {
+    MEDIA11: (CameraCapabilityView11, CAPABILITIES),
+    MEDIA12: (CameraCapabilityView12, CAPABILITIES3),
+    MEDIA13: (CameraCapabilityView13, CAPABILITIES4),
+    MEDIA14: (CameraCapabilityView14, CAPABILITIES5),
+}
+
+
+@lru_cache(maxsize=32)
+def _checked_gauge(raw: str) -> None:
+    # Cache only successful validation of the exact JSONB snapshot. Access,
+    # server receipt time and device status are checked on every read.
+    validate_gauge(json.loads(raw))
 
 
 async def camera_capability(
@@ -129,6 +126,10 @@ async def camera_capability(
         and (not native or media_version != 3)
     ):
         raise ValueError("unsupported_camera_projection_selection")
+    revision = camera_revision
+    if revision not in (MEDIA13, MEDIA14):
+        revision = MEDIA12 if media_version == 3 else MEDIA11
+    native_view, capabilities = _NATIVE[revision]
     connection = await session.scalar(
         select(DeviceConnection).where(DeviceConnection.device_id == device_id)
     )
@@ -147,7 +148,12 @@ async def camera_capability(
     fresh = False
     if gauge is not None:
         try:
-            validate_gauge(gauge.gauges)
+            snapshot = json.dumps(
+                gauge.gauges, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+            )
+            if len(snapshot) > 32768:
+                raise ValueError("invalid_camera_json_bounds")
+            _checked_gauge(snapshot)
             observed = camera_from_gauge(gauge.gauges, "cam:ip000001")
             if observed and observed.get("camera_contract_revision") == REVISION:
                 camera = copy.deepcopy(observed)
@@ -158,15 +164,7 @@ async def camera_capability(
                 if item["source_id"] == "cam:ip000001"
             ]
             if native and len(matches) == 1:
-                observation = (
-                    validate14
-                    if camera_revision == MEDIA14
-                    else (
-                        validate13
-                        if camera_revision == MEDIA13
-                        else validate12 if media_version == 3 else validate11
-                    )
-                )("camera_observation", matches[0])
+                observation = native_view.check("camera_observation", matches[0])
                 if camera:
                     camera["actual_track"] = None
             updated = gauge.updated_at
@@ -182,11 +180,8 @@ async def camera_capability(
         except ValueError, TypeError, AttributeError, KeyError:
             camera = None
             observation = None
-    actual_track = (
-        observation.get("actual_track")
-        if native and observation
-        else None if native else camera.get("actual_track") if camera else None
-    )
+    source = observation if native else camera
+    actual_track = source.get("actual_track") if source else None
     reason = (
         "camera_main_app_offline"
         if not online
@@ -208,39 +203,13 @@ async def camera_capability(
         reason = "camera_monotonic_runtime_disabled"
     if native and reason is None and not settings.camera.native_auto_enabled:
         reason = "camera_native_auto_disabled"
-    view_type = (
-        (
-            CameraCapabilityView14
-            if camera_revision == MEDIA14
-            else (
-                CameraCapabilityView13
-                if camera_revision == MEDIA13
-                else (
-                    CameraCapabilityView12
-                    if media_version == 3
-                    else CameraCapabilityView11
-                )
-            )
-        )
-        if native
-        else CameraCapabilityView
-    )
-    extra = (
-        {
+    view_type = native_view if native else CameraCapabilityView
+    extra = {}
+    if native:
+        extra = {
             "camera_observation": observation,
-            "camera_capabilities": copy.deepcopy(
-                CAPABILITIES5
-                if camera_revision == MEDIA14
-                else (
-                    CAPABILITIES4
-                    if camera_revision == MEDIA13
-                    else CAPABILITIES3 if media_version == 3 else CAPABILITIES
-                )
-            ),
+            "camera_capabilities": copy.deepcopy(capabilities),
         }
-        if native
-        else {}
-    )
     return view_type(
         **extra,
         camera=camera,

@@ -46,7 +46,7 @@ def schema_validator(filename: str, definition: str):
     )
 
 
-def bounded_json(value: Any, limit: int, depth: int = 12) -> None:
+def bounded_json(value: Any, limit: int, depth: int = 12) -> str:
     try:
         raw = json.dumps(
             value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
@@ -60,13 +60,14 @@ def bounded_json(value: Any, limit: int, depth: int = 12) -> None:
             if isinstance(item, dict):
                 for key, child in item.items():
                     if not isinstance(key, str):
-                        raise ValueError
+                        raise TypeError
                     visit(child, level + 1)
             elif isinstance(item, list):
                 for child in item:
                     visit(child, level + 1)
 
         visit(value, 0)
+        return raw
     except ValueError, TypeError, RecursionError, UnicodeError:
         raise ValueError("invalid_camera_json_bounds") from None
 

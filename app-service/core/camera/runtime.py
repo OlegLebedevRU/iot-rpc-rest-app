@@ -14,7 +14,7 @@ from core import worker_wake
 from core.camera import changes
 from core.camera.contract import bounded_json
 from core.camera.runtime_inbox import enqueue, remember
-from core.camera.runtime_state import CameraMachine, increase
+from core.camera.runtime_state import SUCCESS, CameraMachine, increase, record_ack
 from core.camera.runtime_store import AuthorityStore
 from core.camera.runtime_wire import CameraRuntimeCommand, digest
 from core.config import settings
@@ -72,6 +72,11 @@ class CameraRuntime:
         bounded_json(value, 32768, 12)
         if value.get("sn", sn) != sn:
             raise ValueError("camera_runtime_sn_mismatch")
+        remote = not self.owns_issuer and isinstance(self.store, AuthorityStore)
+        if remote and action == "ack" and value.get("result") in SUCCESS:
+            recorded = await self._receipt(sn, value)
+            if recorded is not None:
+                return recorded
         async with self.store.locked(sn) as (row, now):
             # Check ownership under the same row lock as enqueue. No second
             # read and validation of the live document for every ACK.
@@ -87,7 +92,6 @@ class CameraRuntime:
                 now,
                 now + timedelta(seconds=timeout),
             )
-        remote = not self.owns_issuer and isinstance(self.store, AuthorityStore)
         event = changes.subscribe(sn) if remote else None
         if not self.owns_issuer:
             await worker_wake.notify(worker_wake.CAMERA, sn)
@@ -112,6 +116,26 @@ class CameraRuntime:
             if event is None:
                 await asyncio.sleep(0.025)
         raise TimeoutError("camera_runtime_job_timeout")
+
+    async def _receipt(self, sn: str, value: dict) -> bool | None:
+        # Never jump the issuer queue or acknowledge a held/unconfirmed command.
+        # Loss of ownership and negative outcomes require an issuer decision.
+        key = value["command_id"]
+        async with self.store.locked(sn, ack_id=key) as (row, now):
+            state = row.state
+            if (
+                not row.owner
+                or not row.owner_until
+                or row.owner_until <= now
+                or not state["enrolled"]
+                or state["jobs"]
+                or state["outbox"]
+            ):
+                return None
+            if not record_ack(state, value):
+                return False
+        await changes.notify(sn)
+        return True
 
     async def pump(self, sn: str) -> None:
         if not self.owns_issuer:
@@ -168,7 +192,8 @@ class CameraRuntime:
                 try:
                     if datetime.fromisoformat(job["until"]) <= db_now:
                         raise ValueError("camera_job_expired")
-                    value = copy.deepcopy(job["value"])
+                    # The job has been popped. No other consumer owns this value.
+                    value = job["value"]
                     if job["action"] == "quality":
                         from core.camera.quality_policy import quality_enabled
 
@@ -189,9 +214,19 @@ class CameraRuntime:
             deadlines = [
                 state[k]["deadline"] for k in ("active", "ready", "pending") if state[k]
             ]
+            # Held messages cannot be published before the Redis reservation.
+            # Discard expired entries in this transaction instead of relocking.
+            state["outbox"] = [
+                entry for entry in state["outbox"] if entry["deadline"] > tick
+            ]
             deadlines.extend(entry["deadline"] for entry in state["outbox"])
-            self.due[sn] = min([tick + 4000, *deadlines])
-            needs_flush = bool(state["outbox"])
+            if state["jobs"]:
+                deadlines.append(tick)
+            refresh = tick + max(
+                0, int((row.owner_until - db_now).total_seconds() * 1000) - 2000
+            )
+            self.due[sn] = min([refresh, *deadlines])
+            needs_flush = any(not entry["held"] for entry in state["outbox"])
         if batch_size and isinstance(self.store, AuthorityStore):
             await changes.notify(sn)
         if needs_flush:
@@ -356,12 +391,13 @@ class CameraRuntime:
         lease = await lease_registry.get(UUID(value["lease_id"]))
         from core.camera.media_clock import camera_media_clock
 
-        raw = (
-            await camera_media_clock.client.hgetall(f"l4d:lease:{value['lease_id']}")
-            if lease
-            else {}
-        )
-        camera3 = camera_media_clock.scoped(raw)
+        camera3 = getattr(lease, "camera_scoped", None) if lease else False
+        if camera3 is None:
+            camera3 = camera_media_clock.scoped(
+                await camera_media_clock.client.hgetall(
+                    f"l4d:lease:{value['lease_id']}"
+                )
+            )
         media_lease = None
         if camera3:
             media_lease = await camera_media_clock.export(lease)
@@ -455,14 +491,14 @@ async def camera_runtime_loop(runtime: CameraRuntime, wait=None) -> None:
                         candidates = await runtime.store.candidates()
                     reconcile_at = time.monotonic() + 4
                 else:
-                    candidates = list(
-                        hints
-                        | {
-                            sn
-                            for sn, deadline in runtime.due.items()
-                            if deadline <= runtime.monotonic()
-                        }
-                    )
+                    candidates = []
+                if wait is not None:
+                    # Do not lose a wake or a local expiry coinciding with repair.
+                    tick = runtime.monotonic()
+                    due = {
+                        sn for sn, deadline in runtime.due.items() if deadline <= tick
+                    }
+                    candidates = list(dict.fromkeys([*candidates, *hints, *due]))
                 hints.clear()
                 runtime.worker_progress = time.monotonic()
                 for sn in candidates:
