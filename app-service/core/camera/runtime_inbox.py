@@ -1,4 +1,4 @@
-"""Bounded pending work; only unprocessed enrollment hellos may supersede peers."""
+"""Bounded pending work; coalesce matching hellos or adjacent live renewals."""
 
 from datetime import datetime
 from uuid import uuid4
@@ -19,7 +19,7 @@ def enqueue(state, action, value, now, until):
     comparable = {
         k: v
         for k, v in value.items()
-        if k not in ("enrollment_id", "admission_high_water")
+        if hello and k not in ("enrollment_id", "admission_high_water")
     }
     duplicate = None
     for job in jobs:
@@ -49,6 +49,16 @@ def enqueue(state, action, value, now, until):
         else:
             retained.append(job)
     state["jobs"] = retained
+    # Only the trailing identical request can share a result. Never cross a
+    # STOP, ownership/stream change, or a request that has already expired.
+    if (
+        action == "renew_live"
+        and value.get("contract_version") == 3
+        and retained
+        and retained[-1]["action"] == action
+        and retained[-1]["value"] == value
+    ):
+        return retained[-1]["id"]
     if duplicate:
         return duplicate
     if len(retained) >= 64:

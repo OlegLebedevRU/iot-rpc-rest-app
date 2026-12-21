@@ -12,7 +12,9 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from core.camera import changes
 from core.camera.authority_state import load_state
+from core.camera.runtime_state import renewal
 from core.models.camera_authority import CameraAuthority, CameraHistory
 from core.models.db_helper import db_helper
 
@@ -103,7 +105,7 @@ class AuthorityStore:
 
     @asynccontextmanager
     async def locked(
-        self, sn: str, *, ack_id: str | None = None
+        self, sn: str, *, ack_id: str | None = None, inbox: bool = False
     ) -> AsyncIterator[tuple[CameraAuthority, datetime]]:
         async with self.sessions() as session, session.begin():
             # The outer SELECT evaluates the volatile clock after LockRows.
@@ -128,7 +130,20 @@ class AuthorityStore:
                 await hydrate(session, sn, original, ack_id)
             if original["commands"] and not legacy:
                 load_state(original, detached=True, projected=True)
-            row.state = copy.deepcopy(original)
+            if inbox and not legacy:
+                # A client can enqueue/expire jobs or attach one successful
+                # receipt. Only the issuer mutates the rest of the document.
+                draft = {
+                    **original,
+                    "result_order": original["result_order"].copy(),
+                    "results": {},
+                    "commands": copy.deepcopy(original["commands"]),
+                }
+                if ack_id and (receipt := renewal(original, ack_id)):
+                    draft["active"] = {**original["active"], "renewal": receipt.copy()}
+                row.state = draft
+            else:
+                row.state = copy.deepcopy(original)
             yield row, now
             if legacy or row.state != original:
                 load_state(row.state, detached=True, projected=not legacy)
@@ -139,14 +154,31 @@ class AuthorityStore:
     async def get(self, sn: str) -> dict:
         """Live snapshot with ID indexes. Use poll to retrieve a receipt."""
         async with self.sessions() as session:
-            state = await session.scalar(
-                select(CameraAuthority.state).where(CameraAuthority.sn == sn)
-            )
-            if state is None:
-                raise ValueError("camera_authority_not_provisioned")
-            return project(state)
+            row = (
+                await session.execute(
+                    select(
+                        CameraAuthority.state,
+                        CameraAuthority.owner,
+                        CameraAuthority.owner_until > func.now(),
+                    ).where(CameraAuthority.sn == sn)
+                )
+            ).one_or_none()
+        if row is None:
+            raise ValueError("camera_authority_not_provisioned")
+        raw, owner, current = row
+        state = project(raw)
+        # A process pulse can describe idle enrollment, never restore a stream.
+        if (
+            state["enrolled"]
+            and not current
+            and (not owner or not await changes.alive(owner))
+        ):
+            state["enrolled"] = False
+        return state
 
-    async def poll(self, sn: str, key: str, *, ack: bool) -> dict | None:
+    async def poll(
+        self, sn: str, key: str, *, ack: bool, renewing: bool = False
+    ) -> dict | None:
         """Read authority and one receipt from the same MVCC snapshot."""
         kind = "commands" if ack else "results"
         query = (
@@ -171,9 +203,16 @@ class AuthorityStore:
                 payload is not None
             ):
                 raise ValueError("camera_history_missing")
-            receipt = state[kind].get(key)
+            receipt = renewal(state, key) or state[kind].get(key)
             if ack:
                 return state if receipt is None or receipt.get("ack") else None
+            if (
+                renewing
+                and not receipt
+                and not any(j["id"] == key for j in state["jobs"])
+            ):
+                # STOP or takeover consumed the job and retired the receipt.
+                raise ValueError("camera_command_retired")
             return state if receipt is not None else None
 
     async def candidates(self) -> list[str]:
@@ -182,17 +221,22 @@ class AuthorityStore:
                 select(CameraAuthority.sn)
                 .where(
                     or_(
-                        CameraAuthority.owner.is_not(None),
-                        CameraAuthority.state["configured"].astext.is_not(None),
-                    ),
-                    or_(
-                        CameraAuthority.owner.is_(None),
-                        CameraAuthority.owner_until.is_(None),
-                        CameraAuthority.owner_until
-                        <= func.now() + timedelta(seconds=2),
                         CameraAuthority.state["jobs"].astext.is_distinct_from("[]"),
                         CameraAuthority.state["outbox"].astext.is_distinct_from("[]"),
-                    ),
+                        and_(
+                            or_(
+                                *(
+                                    CameraAuthority.state[k].astext.is_not(None)
+                                    for k in ("active", "ready", "pending")
+                                )
+                            ),
+                            or_(
+                                CameraAuthority.owner_until.is_(None),
+                                CameraAuthority.owner_until
+                                <= func.now() + timedelta(seconds=2),
+                            ),
+                        ),
+                    )
                 )
                 .order_by(CameraAuthority.owner_until.asc().nullsfirst())
                 .limit(256)

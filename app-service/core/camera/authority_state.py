@@ -207,6 +207,42 @@ def load_state(value: dict, *, detached: bool = False, projected: bool = False) 
                 or item["start"]["admission_seq"] > value["counter"]
             ):
                 raise ValueError("active_counter")
+            if name == "active" and "renewal" in item:
+                receipt = item["renewal"]
+                msg = receipt["message"]
+                wire(msg)
+                if (
+                    msg["type"] != "lease_renew"
+                    or msg["command_seq"] != item["seq"]
+                    or msg["command_id"] in value["command_order"]
+                    or any(
+                        msg[k] != item["start"][k]
+                        for k in (
+                            "sn",
+                            "issuer_epoch",
+                            "binding",
+                            "admission_seq",
+                            "lease_id",
+                            "stream_instance_id",
+                        )
+                    )
+                    or (
+                        "ack" in receipt
+                        and (
+                            receipt["ack"].get("result") != "renewed"
+                            or any(
+                                receipt["ack"].get(k) != msg[k]
+                                for k in (
+                                    "sn",
+                                    "command_id",
+                                    "lease_id",
+                                    "stream_instance_id",
+                                )
+                            )
+                        )
+                    )
+                ):
+                    raise ValueError("renewal")
             if name in ("ready", "active"):
                 command = item["query" if name == "ready" else "start"]
                 if (

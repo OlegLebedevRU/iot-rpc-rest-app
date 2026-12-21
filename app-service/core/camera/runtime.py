@@ -15,7 +15,14 @@ from core import worker_wake
 from core.camera import changes
 from core.camera.contract import bounded_json
 from core.camera.runtime_inbox import enqueue, remember
-from core.camera.runtime_state import SUCCESS, CameraMachine, increase, record_ack
+from core.camera.runtime_state import (
+    SUCCESS,
+    CameraMachine,
+    archive,
+    increase,
+    record_ack,
+    renewal,
+)
 from core.camera.runtime_store import AuthorityStore
 from core.camera.runtime_wire import CameraRuntimeCommand, digest
 from core.config import settings
@@ -108,9 +115,11 @@ class CameraRuntime:
             self.due.clear()
         return self._owner
 
-    async def _poll(self, sn: str, key: str, *, ack: bool = False) -> dict | None:
+    async def _poll(
+        self, sn: str, key: str, *, ack: bool = False, renewing: bool = False
+    ) -> dict | None:
         if isinstance(self.store, AuthorityStore):
-            return await self.store.poll(sn, key, ack=ack)
+            return await self.store.poll(sn, key, ack=ack, renewing=renewing)
         return await self.store.get(sn)
 
     async def submit(
@@ -125,13 +134,19 @@ class CameraRuntime:
         direct = remote and action == "ack" and value.get("result") in SUCCESS
         event = None
         lock = (
-            self.store.locked(sn, ack_id=value["command_id"])
-            if direct
+            self.store.locked(
+                sn, ack_id=value["command_id"] if direct else None, inbox=True
+            )
+            if remote
             else self.store.locked(sn)
         )
         async with lock as (row, now):
             state = row.state
-            if action == "ack" and value["command_id"] not in state["command_order"]:
+            if (
+                action == "ack"
+                and value["command_id"] not in state["command_order"]
+                and not renewal(state, value["command_id"])
+            ):
                 return False
             # Decide and enqueue under one fence. Do not jump queued work,
             # accept held messages or let a client apply rejection side effects.
@@ -174,7 +189,9 @@ class CameraRuntime:
                 if self.monotonic() >= deadline:
                     break
                 event = changes.subscribe(sn)
-            state = await self._poll(sn, job_id)
+            state = await self._poll(sn, job_id, renewing=action == "renew_live")
+            if state and (live := renewal(state, job_id)):
+                return live["message"]
             result = state["results"].get(job_id) if state is not None else None
             if result is not None:
                 if "error" in result:
@@ -256,6 +273,27 @@ class CameraRuntime:
                         if live_renew and value.get("contract_version") == 3:
                             budget -= 25
                         value["budget_ms"] = budget
+                    if live_renew and value.get("contract_version") == 3:
+                        # The FIFO job ID also identifies its command. Publish only
+                        # after commit. A failed guard discards this small draft.
+                        active = state["active"]
+                        if not active:
+                            raise ValueError("camera_stream_not_live")
+                        draft = {
+                            **state,
+                            "active": active.copy(),
+                            "outbox": state["outbox"].copy(),
+                        }
+                        CameraMachine(draft, tick, origin[1] + tick - origin[0]).apply(
+                            "renew", value, renewal_id=job["id"]
+                        )
+                        await retain_live(value)
+                        previous = active.get("renewal")
+                        if previous and not previous.get("ack"):
+                            # Preserve late ACK/NACK and ambiguous delivery retries.
+                            archive(draft, previous)
+                        state = row.state = draft
+                        continue
                     updated = copy.deepcopy(state)
                     machine = CameraMachine(updated, tick, origin[1] + tick - origin[0])
                     result = machine.apply(action, value)
@@ -289,7 +327,12 @@ class CameraRuntime:
             refresh = tick + max(
                 0, int((row.owner_until - db_now).total_seconds() * 1000) - 2000
             )
-            self.due[sn] = min([refresh, *deadlines])
+            # Enrollment alone is not work. The next durable job can reacquire
+            # this idle fence, or a successor can invalidate the epoch under lock.
+            if deadlines:
+                self.due[sn] = min(refresh, *deadlines)
+            else:
+                self.due.pop(sn, None)
             needs_flush = any(not entry["held"] for entry in state["outbox"])
         if batch_size and isinstance(self.store, AuthorityStore):
             await changes.notify(sn)
@@ -335,7 +378,9 @@ class CameraRuntime:
                     "stream_quality_set",
                 ):
                     try:
-                        receipt = row.state["commands"].get(message["command_id"], {})
+                        receipt = renewal(
+                            row.state, message["command_id"]
+                        ) or row.state["commands"].get(message["command_id"], {})
                         authority_value = {
                             **message,
                             **{
@@ -377,6 +422,12 @@ class CameraRuntime:
             if any(not entry["held"] for entry in pending):
                 self.due[sn] = min(self.due.get(sn, tick + 250), tick + 250)
             row.state["outbox"] = pending
+            if (
+                not pending
+                and not row.state["jobs"]
+                and not any(row.state[k] for k in ("active", "ready", "pending"))
+            ):
+                self.due.pop(sn, None)
 
     async def command(
         self, action: str, epoch, lease=None, readiness_nonce: str | None = None
@@ -446,7 +497,7 @@ class CameraRuntime:
             state = await self._poll(sn, key, ack=True)
             ack = None
             if state is not None:
-                receipt = state["commands"].get(key)
+                receipt = renewal(state, key) or state["commands"].get(key)
                 if receipt is None:
                     raise ValueError("camera_command_retired")
                 ack = receipt.get("ack")
@@ -571,6 +622,10 @@ async def camera_runtime_loop(runtime: CameraRuntime, wait=None) -> None:
                 if time.monotonic() >= reconcile_at:
                     async with asyncio.timeout(10):
                         candidates = await runtime.store.candidates()
+                        if wait is not None and isinstance(
+                            runtime.store, AuthorityStore
+                        ):
+                            await changes.heartbeat(runtime.owner)
                     reconcile_at = time.monotonic() + 4
                 else:
                     candidates = []

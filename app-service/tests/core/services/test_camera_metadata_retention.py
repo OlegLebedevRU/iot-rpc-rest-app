@@ -142,12 +142,12 @@ async def test_bound_camera_missing_or_mismatched_record_fails_before_touch(
         await env.e.clock.client.set(
             env.key, json.dumps({"camera_stream": record}), ex=10
         )
-    touch = AsyncMock(wraps=env.e.clock.touch)
-    monkeypatch.setattr(env.e.clock, "touch", touch)
+    key = f"l4d:lease:{env.e.lease.lease_id}"
+    before = await env.e.clock.client.hgetall(key)
     with pytest.raises(HTTPException) as exc:
         await keepalive(env)
     assert exc.value.status_code == 409
-    touch.assert_not_awaited()
+    assert await env.e.clock.client.hgetall(key) == before
     env.actor.assert_not_awaited()
     env.sender.assert_not_awaited()
 
@@ -317,3 +317,129 @@ async def test_live_renew_recheck(environment, monkeypatch, shortfall, delivered
     if delivered:
         assert renew["expires_at_ms"] - renew["issued_at_ms"] <= 60000 - shortfall
     assert not e.store.row.state["outbox"]
+
+
+def test_live_renew_shares_only_a_pending_identical_tail():
+    from datetime import UTC, datetime, timedelta
+
+    from core.camera.runtime_inbox import enqueue
+    from core.camera.runtime_state import initial_state
+
+    state = initial_state()
+    now = datetime.now(UTC)
+    value = {"contract_version": 3, "media_clock_id": str(uuid4())}
+
+    def add(action="renew_live", data=value):
+        return enqueue(state, action, data, now, now + timedelta(seconds=5))
+
+    first = add()
+    assert add() == first
+    add("stop", {})
+    second = add()
+    assert second != first
+    assert add(data={**value, "media_clock_id": str(uuid4())}) != second
+    last = add()
+    now += timedelta(seconds=6)
+    assert add() != last
+    assert state["results"][last] == {"error": "camera_job_expired"}
+
+
+@pytest.mark.anyio
+async def test_stop_between_watch_and_exec_cannot_extend_clock(camera_env, monkeypatch):
+    env = camera_env
+    client = env.e.clock.client
+    pipe = type(client.pipeline())
+    execute = pipe.execute
+    key = f"l4d:lease:{env.e.lease.lease_id}"
+    before = await client.hgetall(key)
+
+    async def stop(self, *args, **kwargs):
+        if self.watching and any(c[0][0] == "HSET" for c in self.command_stack):
+            await client.set(
+                env.key,
+                json.dumps({"camera_stream": {**env.record, "state": "stopped"}}),
+            )
+        return await execute(self, *args, **kwargs)
+
+    monkeypatch.setattr(pipe, "execute", stop)
+    with pytest.raises(HTTPException) as exc:
+        await keepalive(env)
+    assert exc.value.status_code == 409
+    assert await client.hgetall(key) == before
+    env.actor.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_live_receipt_retry_replay_and_rejection(environment, monkeypatch):
+    e = environment
+    sn = runtime_tests.SN
+    await runtime_tests.enroll(e)
+    value, _ = await runtime_tests.start(e)
+    guard = AsyncMock()
+    monkeypatch.setattr(issuer, "retain_live", guard)
+
+    async def renew():
+        e.clock.advance(5000)
+        return await e.runtime.submit(
+            sn, "renew_live", {**value, "contract_version": 3}
+        )
+
+    send = e.runtime.send
+    e.runtime.send = AsyncMock(side_effect=ConnectionError())
+    first = await renew()
+    assert e.store.row.state["outbox"][0]["message"] == first
+    e.runtime.send = send
+    await e.runtime.flush(sn)
+    assert e.sent[-1] == first
+    second = await renew()
+    state = e.store.row.state
+    assert first["command_id"] in state["commands"]
+    assert second["command_id"] not in state["command_order"] + state["result_order"]
+    ack = {k: second[k] for k in ("sn", "command_id", "lease_id", "stream_instance_id")}
+    assert not issuer.record_ack(state, {**ack, "result": "started"})
+    assert issuer.record_ack(state, {**ack, "result": "renewed"})
+    assert issuer.record_ack(state, {**ack, "result": "renewed"})
+    third = await renew()
+    state = e.store.row.state
+    assert not issuer.record_ack(state, {**ack, "result": "renewed"})
+    assert issuer.record_ack(
+        state, {**ack, "command_id": third["command_id"], "result": "nack"}
+    )
+    assert state["active"] is None
+    assert third["command_id"] in state["command_order"]
+
+
+@pytest.mark.anyio
+async def test_live_renew_guard_failure_never_commits_a_command(
+    environment, monkeypatch
+):
+    e = environment
+    await runtime_tests.enroll(e)
+    value, _ = await runtime_tests.start(e)
+    e.clock.advance(5000)
+    before = copy.deepcopy(e.store.row.state["active"])
+    count = len(e.sent)
+    monkeypatch.setattr(
+        issuer,
+        "retain_live",
+        AsyncMock(side_effect=ValueError("camera_retention_busy")),
+    )
+    with pytest.raises(ValueError, match="camera_retention_busy"):
+        await e.runtime.submit(
+            runtime_tests.SN, "renew_live", {**value, "contract_version": 3}
+        )
+    assert e.store.row.state["active"] == before
+    assert len(e.sent) == count
+
+
+@pytest.mark.anyio
+async def test_redis_outage_cannot_advertise_expired_issuer(monkeypatch):
+    from core.camera.changes import alive, heartbeat
+    from core.redis_helper import redis_helper
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    client = AsyncMock()
+    client.set.side_effect = client.exists.side_effect = RedisConnectionError()
+    monkeypatch.setattr(redis_helper, "get_client", lambda: client)
+    await heartbeat("fixture")
+    assert not await alive("fixture")

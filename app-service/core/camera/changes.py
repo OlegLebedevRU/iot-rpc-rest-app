@@ -17,6 +17,27 @@ subscribe = _signals.subscribe
 wake = _signals.wake
 
 
+async def heartbeat(owner: str) -> None:
+    """One liveness hint per issuer, never permission to publish."""
+    try:
+        async with asyncio.timeout(0.5):
+            await redis_helper.get_client().set(
+                "app1:camera:issuer:" + owner, "1", ex=12
+            )
+    except TimeoutError, RedisError, RuntimeError:
+        log.warning("Camera issuer liveness unavailable")
+
+
+async def alive(owner: str) -> bool:
+    try:
+        async with asyncio.timeout(0.5):
+            return bool(
+                await redis_helper.get_client().exists("app1:camera:issuer:" + owner)
+            )
+    except TimeoutError, RedisError, RuntimeError:
+        return False
+
+
 async def notify(sn: str) -> None:
     try:
         async with asyncio.timeout(0.05):

@@ -176,6 +176,34 @@ class CameraMediaClock:
                     if renew_sec is not None:
                         if type(renew_sec) is not int or not 1 <= renew_sec <= 60:
                             raise ValueError("camera_media_lease_budget")
+                        # Check publisher identity inside the same transaction
+                        # that moves the lease clock and active-key TTL.
+                        from core.remote_input.video_control import video_control
+
+                        store = video_control.store
+                        doc_key = store.key(lease.sn)
+                        await pipe.watch(doc_key)
+                        doc = store.decode(cast(str | None, await pipe.get(doc_key)))
+                        record = doc.get("camera_stream") or {}
+                        live = record and record.get("state") in ("starting", "running")
+                        if (
+                            renewed.org_id != lease.org_id
+                            or renewed.stream_instance_id != lease.stream_instance_id
+                            or (not renewed.stream_instance_id and live)
+                            or (
+                                renewed.stream_instance_id
+                                and (
+                                    not live
+                                    or record["start"]["lease_id"] != current
+                                    or record["start"]["publisher"][
+                                        "stream_instance_id"
+                                    ]
+                                    != str(renewed.stream_instance_id)
+                                    or record.get("media_clock_id") != a["clock_id"]
+                                )
+                            )
+                        ):
+                            raise ValueError("camera_stream_not_live")
                         # A real server keepalive extends Redis authority. Reading
                         # or replaying an export never restarts this budget.
                         remaining = renew_sec * 1000

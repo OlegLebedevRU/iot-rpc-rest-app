@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from datetime import UTC, datetime
-from typing import Any, Literal, cast
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
@@ -342,12 +342,6 @@ class RemoteInputService:
             )
         if lease is None or (not camera3 and not lease.is_active()):
             raise HTTPException(status_code=404, detail="lease not found or expired")
-        if camera3:
-            try:
-                await camera_media_clock.export(lease)
-            except ValueError as exc:
-                raise HTTPException(409, str(exc)) from None
-
         if lease.scope == "files":
             raise HTTPException(status_code=409, detail="use_file_manager_control")
 
@@ -366,32 +360,15 @@ class RemoteInputService:
             if caller_session_id and lease.owner_session_id != caller_session_id:
                 raise HTTPException(status_code=403, detail="lease session mismatch")
 
-        if camera3:
-            camera_record = (await video_control.store.get(lease.sn)).get(
-                "camera_stream"
-            )
-            if lease.stream_instance_id is None:
-                if camera_record and camera_record.get("state") in (
-                    "starting",
-                    "running",
-                ):
-                    raise HTTPException(409, "camera_stream_not_live")
-            elif (
-                not camera_record
-                or camera_record.get("state") not in ("starting", "running")
-                or camera_record["start"]["lease_id"] != str(lease.lease_id)
-                or camera_record["start"]["publisher"]["stream_instance_id"]
-                != str(lease.stream_instance_id)
-            ):
-                raise HTTPException(409, "camera_stream_not_live")
-
         ttl_sec = getattr(lease, "ttl_sec", None) or settings.remote_input.lease_ttl_sec
         old_expires_at = lease.expires_at
-        touched = (
-            cast(Lease | None, await camera_media_clock.touch(lease, ttl_sec))
-            if camera3
-            else await self.leases.touch(lease_id, ttl_sec)
-        )
+        if camera3:
+            try:
+                touched = await camera_media_clock.touch(lease, ttl_sec)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from None
+        else:
+            touched = await self.leases.touch(lease_id, ttl_sec)
         if touched is None:
             raise HTTPException(status_code=404, detail="lease not found or expired")
 

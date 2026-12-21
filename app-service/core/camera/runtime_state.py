@@ -57,9 +57,23 @@ def initial_state() -> dict:
 SUCCESS = frozenset(("started", "already_running", "renewed", "accepted", "injected"))
 
 
+def renewal(state: dict, key: str) -> dict | None:
+    receipt = (state.get("active") or {}).get("renewal")
+    return receipt if receipt and receipt["message"]["command_id"] == key else None
+
+
+def archive(state: dict, receipt: dict) -> None:
+    key = receipt["message"]["command_id"]
+    state["commands"][key] = receipt
+    remember(state, "command", key)
+
+
 def record_ack(state: dict, value: dict) -> bool:
     """Only the issuer can apply rejection side effects. Success updates one receipt."""
-    receipt = state["commands"].get(value["command_id"])
+    live = renewal(state, value["command_id"])
+    receipt = live or state["commands"].get(value["command_id"])
+    if live and value.get("result") in SUCCESS and value["result"] != "renewed":
+        return False
     if receipt and receipt["message"]["type"] == "stream_quality_set":
         return False  # Quality completion is an ordered source report.
     if (
@@ -82,6 +96,8 @@ def record_ack(state: dict, value: dict) -> bool:
         and state["active"]["start"]["admission_seq"]
         == receipt["message"]["admission_seq"]
     ):
+        if live:
+            archive(state, live)
         state.update(active=None, ready=None, outbox=[])
     return True
 
@@ -111,7 +127,9 @@ class CameraMachine:
     def binding(self, boot: str) -> dict:
         return {**self.s["configured"]["binding"], "boot_id": boot}
 
-    def apply(self, action: str, value: dict) -> dict | bool:
+    def apply(
+        self, action: str, value: dict, *, renewal_id: str | None = None
+    ) -> dict | bool:
         self.expire()
         if action == "configure":
             if self.s["active"]:
@@ -228,6 +246,13 @@ class CameraMachine:
                 raise ValueError("camera_lease_budget")
             if action == "renew" and self.now + ttl <= active["deadline"]:
                 raise ValueError("camera_renewal_not_advancing")
+            if (
+                action == "renew"
+                and not renewal_id
+                and (previous := active.pop("renewal", None))
+                and not previous.get("ack")
+            ):
+                archive(self.s, previous)
             active["seq"] = increase(active["seq"])
             command = {
                 k: v
@@ -236,7 +261,7 @@ class CameraMachine:
             }
             command.update(
                 type="lease_renew" if action == "renew" else "stream_stop",
-                command_id=str(uuid4()),
+                command_id=renewal_id or str(uuid4()),
                 command_seq=active["seq"],
                 issued_at_ms=self.issued,
                 expires_at_ms=self.issued + ttl,
@@ -244,6 +269,20 @@ class CameraMachine:
             if action == "renew":
                 command["ttl_sec"] = 60
                 active["deadline"] = self.now + ttl
+                if renewal_id:
+                    active["renewal"] = {
+                        "message": command,
+                        **{
+                            k: value[k]
+                            for k in (
+                                "media_clock_id",
+                                "owner_user_id",
+                                "owner_session_id",
+                            )
+                            if k in value
+                        },
+                    }
+                    return self.emit(command, active["deadline"])
             else:
                 self.s["active"] = self.s["ready"] = None
                 self.s["outbox"] = []

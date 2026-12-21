@@ -316,6 +316,20 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
             return proof
 
         old_proof = await enroll(runtime)
+        from unittest.mock import AsyncMock
+
+        assert sn not in runtime.due
+        async with sessions() as session, session.begin():
+            await session.execute(
+                update(CameraAuthority).values(owner_until=func.now())
+            )
+        assert sn not in await store.candidates()
+        pulse = AsyncMock(return_value=False)
+        monkeypatch.setattr("core.camera.changes.alive", pulse)
+        assert not (await store.get(sn))["enrolled"]
+        pulse.return_value = True
+        assert (await store.get(sn))["enrolled"]
+
         q = await runtime.submit(sn, "readiness", {"sn": sn})
         assert isinstance(q, dict)
         result = {
@@ -385,6 +399,36 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
         assert not await runtime.accept_ack(sn, {**ack, "lease_id": str(uuid4())})
         received = await store.poll(sn, key, ack=True)
         assert received and received["commands"][key]["ack"] == ack
+        if native04 is False:
+            from core.camera.runtime_wire import CameraRuntimeCommand
+
+            monkeypatch.setattr("core.camera.runtime.retain_live", AsyncMock())
+            await asyncio.sleep(0.06)
+            snapshot = await store.get(sn)
+            live = await runtime.submit(
+                sn,
+                "renew_live",
+                {
+                    **{k: command[k] for k in ("sn", "lease_id", "stream_instance_id")},
+                    "contract_version": 3,
+                    "media_clock_id": str(uuid4()),
+                },
+            )
+            assert isinstance(live, dict)
+            key2 = live["command_id"]
+            assert await store.poll(sn, key2, ack=True) is None
+            with pytest.raises(ValueError, match="camera_command_retired"):
+                await store.poll(sn, str(uuid4()), ack=False, renewing=True)
+            receipt = {**ack, "command_id": key2, "result": "renewed"}
+            assert await client.accept_ack(sn, receipt)
+            assert await client.accept_ack(sn, receipt)
+            assert (
+                await client.wait_ack(CameraRuntimeCommand(live), timeout=1)
+            ).result == "renewed"
+            current = await store.get(sn)
+            assert current["active"]["renewal"]["ack"] == receipt
+            for index in ("command_order", "result_order"):
+                assert current[index] == snapshot[index]
         from sqlalchemy import event
 
         statements = []
@@ -425,6 +469,7 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
                     owner_until=func.now() - __import__("datetime").timedelta(seconds=1)
                 )
             )
+        assert sn in await store.candidates()
         successor = CameraRuntime(store, send, authority)
         await successor.pump(sn)
         state = await store.get(sn)
