@@ -249,7 +249,13 @@ class CameraRuntime:
                     live_renew = job["action"] == "renew_live"
                     action = "renew" if live_renew else job["action"]
                     if action in ("start", "renew", "quality"):
-                        value["budget_ms"] = await self.authority(sn, value)
+                        budget = await self.authority(sn, value)
+                        # Two conservative TTL samples can differ by the Redis
+                        # round trip. Shorten the command deadline before commit,
+                        # never extend it or relax the final publication fence.
+                        if live_renew and value.get("contract_version") == 3:
+                            budget -= 25
+                        value["budget_ms"] = budget
                     updated = copy.deepcopy(state)
                     machine = CameraMachine(updated, tick, origin[1] + tick - origin[0])
                     result = machine.apply(action, value)
@@ -346,10 +352,20 @@ class CameraRuntime:
                         lease_budget = await self.authority(sn, authority_value)
                         remaining = entry["deadline"] - self.monotonic()
                         if remaining <= 0 or lease_budget < remaining:
-                            # A shorter transport TTL cannot repair a stale wire
-                            # lease budget. Never publish that payload after shrink.
+                            log.warning(
+                                "camera publish skipped op=%s id=%s remaining_ms=%s authority_ms=%s",
+                                message["type"],
+                                message["command_id"],
+                                remaining,
+                                lease_budget,
+                            )
                             continue
                     except ValueError:
+                        log.warning(
+                            "camera publish denied op=%s id=%s",
+                            message["type"],
+                            message["command_id"],
+                        )
                         continue
                 try:
                     # Hold the durable fence lock through broker confirmation.
@@ -463,11 +479,12 @@ class CameraRuntime:
             )
         media_lease = None
         if camera3:
-            media_lease = await camera_media_clock.export(lease)
+            media_lease, lease = await camera_media_clock.read(lease)
             if value.get("media_clock_id") != media_lease.media_clock_id:
                 raise ValueError("camera_media_clock_mismatch")
         if (
             not lease
+            or (camera3 and str(lease.lease_id) != value["lease_id"])
             or (not camera3 and not lease.is_active())
             or lease.sn != sn
             or lease.scope != "stream"
@@ -481,25 +498,15 @@ class CameraRuntime:
         for key in ("owner_user_id", "owner_session_id"):
             if key in value and value[key] != getattr(lease, key):
                 raise ValueError("camera_lease_owner_changed")
-        # The active Redis key has the actual lease TTL (the hash has +30s retention).
-        # UTC movement cannot enlarge the exported issuer-coordinate budget.
-        client = redis_helper.get_client()
-        key = f"l4d:lease:active:{sn}"
-        before = time.monotonic_ns() // 1000000
-        async with client.pipeline(transaction=True) as pipe:
-            pipe.get(key)
-            pipe.pttl(key)
-            active, remaining = await pipe.execute()
-        remaining -= time.monotonic_ns() // 1000000 - before
-        if active != value["lease_id"] or remaining <= 0:
-            raise ValueError("camera_lease_invalid")
+        # The v3 clock already read the active pointer and PTTL under
+        # WATCH. Only older leases need a separate active-key transaction.
         if media_lease is not None:
             if media_lease.sampled_mono_ms is None:
                 raise ValueError("camera_media_clock_lost_or_expired")
             elapsed = camera_media_clock.monotonic() - media_lease.sampled_mono_ms
             if elapsed < 0:
                 raise ValueError("camera_media_clock_lost_or_expired")
-            remaining = min(remaining, media_lease.media_remaining_ms - elapsed)
+            remaining = media_lease.media_remaining_ms - elapsed
             if "media_lease_expires_at" in value:
                 expiry = value["media_lease_expires_at"]
                 if type(expiry) is not int:
@@ -511,6 +518,18 @@ class CameraRuntime:
                 )
             if remaining <= 0:
                 raise ValueError("camera_lease_invalid")
+            return remaining
+
+        client = redis_helper.get_client()
+        key = f"l4d:lease:active:{sn}"
+        before = time.monotonic_ns() // 1000000
+        async with client.pipeline(transaction=True) as pipe:
+            pipe.get(key)
+            pipe.pttl(key)
+            active, remaining = await pipe.execute()
+        remaining -= time.monotonic_ns() // 1000000 - before
+        if active != value["lease_id"] or remaining <= 0:
+            raise ValueError("camera_lease_invalid")
         return min(60000, remaining)
 
     @staticmethod

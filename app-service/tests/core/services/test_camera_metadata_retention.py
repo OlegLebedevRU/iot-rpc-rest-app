@@ -297,3 +297,23 @@ async def test_live_renew_is_one_fenced_job(environment, monkeypatch):
     assert e.sent[-1] == renew
     assert not e.store.row.state["outbox"]
     assert guard.await_count == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("shortfall", "delivered"), [(1, True), (2000, False)])
+async def test_live_renew_recheck(environment, monkeypatch, shortfall, delivered):
+    e = environment
+    await runtime_tests.enroll(e)
+    value, _ = await runtime_tests.start(e)
+    e.clock.advance(5000)
+    monkeypatch.setattr(issuer, "retain_live", AsyncMock())
+    e.runtime.authority = AsyncMock(side_effect=[60000, 60000 - shortfall])
+    before = len(e.sent)
+    renew = await e.runtime.submit(
+        runtime_tests.SN, "renew_live", {**value, "contract_version": 3}
+    )
+    assert e.runtime.authority.await_count == 2
+    assert e.sent[before:] == ([renew] if delivered else [])
+    if delivered:
+        assert renew["expires_at_ms"] - renew["issued_at_ms"] <= 60000 - shortfall
+    assert not e.store.row.state["outbox"]

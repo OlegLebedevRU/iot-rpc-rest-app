@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 
 from redis.exceptions import WatchError
 
-from core.remote_input.leases import LEASE_DUE, _dict_to_lease, _lease_to_dict
+from core.remote_input.leases import LEASE_DUE, Lease, _dict_to_lease, _lease_to_dict
 
 
 @lru_cache(maxsize=1)
@@ -108,7 +108,7 @@ class CameraMediaClock:
 
     async def read(
         self, lease, *, initialize: bool = False, renew_sec: int | None = None
-    ) -> tuple[MediaLease, object]:
+    ) -> tuple[MediaLease, Lease]:
         key = f"l4d:lease:{lease.lease_id}"
         active = f"l4d:lease:active:{lease.sn}"
         for _ in range(5):
@@ -124,6 +124,7 @@ class CameraMediaClock:
                     if (
                         not raw
                         or current != str(lease.lease_id)
+                        or raw.get("lease_id") != current
                         or remaining <= 0
                         or now < before
                         or lease.scope != "stream"
@@ -194,9 +195,13 @@ class CameraMediaClock:
                         coordinate,
                         now,
                     )
-                    if renew_sec is None and self.scoped(raw) and previous_mono == now:
-                        return snapshot, renewed
                     pipe.multi()
+                    if renew_sec is None and self.scoped(raw) and previous_mono == now:
+                        # Even a read with no clock update must validate WATCH.
+                        pipe.pttl(active)
+                        if (await pipe.execute())[0] <= 0:
+                            raise ValueError("camera_media_lease_invalid")
+                        return snapshot, renewed
                     if renew_sec is not None:
                         pipe.hset(
                             key,

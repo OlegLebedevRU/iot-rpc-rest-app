@@ -6,12 +6,10 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import uuid4
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
-
 from core.camera.media import CameraEpoch
 from core.camera.media_clock import CameraMediaClock
 from core.remote_input.leases import RedisLeaseRegistry
@@ -19,14 +17,14 @@ from core.remote_input.pending import PendingCommandRegistry
 from core.remote_input.presence import PresenceRegistry
 from core.remote_input.service import RemoteInputService
 from core.remote_input.video_control import video_control
+from fastapi import HTTPException
 
 from .test_camera_media3 import configured
 
 
 def test_shared_camera_clock_vectors_and_lease_dto():
-    from jsonschema import Draft202012Validator, FormatChecker
-
     from core.remote_input.video_api import CameraLeaseView12
+    from jsonschema import Draft202012Validator, FormatChecker
 
     packet = Path(__file__).resolve().parents[4] / "contracts/camera-media-v3-adapter"
     vectors = json.loads((packet / "clock-vectors.json").read_text())
@@ -214,7 +212,7 @@ async def test_desktop_lease_has_no_implicit_clock_and_owner_check_stays(clock_e
 async def test_camera_keepalive_uses_trusted_anchor_and_generic_touch_is_untouched(
     clock_env, monkeypatch
 ):
-    from core.camera import media_clock as module
+    import core.camera.media_clock as module
 
     e = clock_env
     await e.clock.export(e.lease, initialize=True)
@@ -257,7 +255,7 @@ async def test_origin_sampling_regression_is_rejected_before_anchor_write(clock_
 async def test_start_budget_is_capped_by_original_media_prepare_even_after_keepalive(
     clock_env, monkeypatch
 ):
-    from core.camera import media_clock as module
+    import core.camera.media_clock as module
     from core.camera.runtime import CameraRuntime
 
     e = clock_env
@@ -288,7 +286,7 @@ async def test_start_budget_is_capped_by_original_media_prepare_even_after_keepa
 async def test_camera_negative_utc_display_does_not_lose_active_slot_or_cleanup(
     clock_env, monkeypatch
 ):
-    from core.camera import media_clock as module
+    import core.camera.media_clock as module
 
     e = clock_env
     await e.clock.export(e.lease, initialize=True)
@@ -316,3 +314,32 @@ async def test_live_camera_cannot_fall_back_when_both_anchor_fields_are_lost(clo
     )
     with pytest.raises(ValueError, match="clock_lost"):
         await e.clock.export(e.lease, initialize=True)
+
+
+@pytest.mark.anyio
+async def test_publication_checks_stream_from_watched_snapshot(clock_env, monkeypatch):
+    import core.camera.media_clock as module
+    from core.camera.runtime import CameraRuntime
+
+    e = clock_env
+    monkeypatch.setattr(module, "camera_media_clock", e.clock)
+    first = await e.clock.export(e.lease, initialize=True)
+    stale = await e.registry.get(e.lease.lease_id)
+    monkeypatch.setattr(
+        "core.remote_input.leases.lease_registry",
+        SimpleNamespace(get=AsyncMock(return_value=stale)),
+    )
+    stream = str(uuid4())
+    await e.clock.client.hset(
+        f"l4d:lease:{e.lease.lease_id}", "stream_instance_id", stream
+    )
+    value = {
+        "lease_id": str(e.lease.lease_id),
+        "media_clock_id": first.media_clock_id,
+        "stream_instance_id": stream,
+    }
+    assert await CameraRuntime.check_lease(e.lease.sn, value) > 0
+    with pytest.raises(ValueError, match="camera_lease_invalid"):
+        await CameraRuntime.check_lease(
+            e.lease.sn, {**value, "stream_instance_id": str(uuid4())}
+        )
