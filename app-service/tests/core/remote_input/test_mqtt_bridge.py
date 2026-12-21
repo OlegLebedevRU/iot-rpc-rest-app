@@ -4,7 +4,6 @@ import json
 from uuid import uuid4
 
 import pytest
-
 from core.remote_input.leases import LeaseRegistry
 from core.remote_input.mqtt_bridge import (
     _SN_STATUS,
@@ -199,6 +198,43 @@ async def test_handle_device_ctl_message_ack_resolves_pending():
         cmd_registry=cmd_reg,
     )
     assert handled_dup is False
+
+
+@pytest.mark.asyncio
+async def test_injected_ack_uses_exact_pending_route_before_camera_lock(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from core.camera.runtime import camera_runtime
+    from core.config import settings
+
+    monkeypatch.setattr(settings.camera, "monotonic_runtime_enabled", True)
+    camera_ack = AsyncMock(return_value=True)
+    monkeypatch.setattr(camera_runtime, "accept_ack", camera_ack)
+    registry = PendingCommandRegistry()
+    cid, lease = uuid4(), uuid4()
+    future = await registry.register(cid, lease, "SNTEST1", "key_event")
+    ack = {
+        "type": "ack",
+        "v": 1,
+        "sn": "SNTEST1",
+        "command_id": str(cid),
+        "lease_id": str(lease),
+        "result": "injected",
+    }
+
+    async def deliver(payload):
+        return await handle_device_ctl_message(
+            routing_key="dev.SNTEST1.ctl", payload=payload, cmd_registry=registry
+        )
+
+    assert await deliver(ack)
+    camera_ack.assert_not_awaited()
+    assert future.result().result == "injected"
+    # A legacy camera can use the same result. It has no operator route.
+    other = {**ack, "command_id": str(uuid4())}
+    assert await deliver(other)
+    camera_ack.assert_awaited_once()
+    assert camera_ack.await_args.args[1]["command_id"] == other["command_id"]
 
 
 @pytest.mark.asyncio

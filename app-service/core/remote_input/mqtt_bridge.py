@@ -268,6 +268,17 @@ async def handle_device_ctl_message(
                     envelope.command_id
                 ) and await cmd_registry.reply(envelope)
 
+            # Both protocols allow 'injected'. A registered operator command
+            # has an exact route validated against SN and the active lease.
+            # Only unclaimed receipts need the camera authority row lock.
+            injected = (
+                isinstance(envelope, CtlAck)
+                and envelope.result == "injected"
+                and envelope.inventory is None
+            )
+            if injected and await cmd_registry.reply(envelope):
+                return True
+
             from core.remote_input.runtime_quality import runtime_quality
 
             if (
@@ -292,7 +303,7 @@ async def handle_device_ctl_message(
                 and envelope.inventory is not None
             ):
                 await p_registry.update_inventory(sn, envelope.inventory)
-            return await cmd_registry.reply(envelope)
+            return not injected and await cmd_registry.reply(envelope)
 
         elif isinstance(envelope, CtlHeartbeat):
             if await p_registry.heartbeat(sn, envelope):
