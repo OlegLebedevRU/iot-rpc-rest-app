@@ -68,6 +68,18 @@ def archive(state: dict, receipt: dict) -> None:
     remember(state, "command", key)
 
 
+def pending_renewal(state: dict) -> str | None:
+    """Only one released, identical live command may be retired by its ACK."""
+    entries = state["outbox"]
+    if len(entries) != 1 or entries[0]["held"]:
+        return None
+    message = entries[0]["message"]
+    receipt = (state["active"] or {}).get("renewal")
+    if receipt and receipt["message"] == message:
+        return message["command_id"]
+    return None
+
+
 def record_ack(state: dict, value: dict) -> bool:
     """Only the issuer can apply rejection side effects. Success updates one receipt."""
     live = renewal(state, value["command_id"])
@@ -89,6 +101,12 @@ def record_ack(state: dict, value: dict) -> bool:
         return False
     if receipt.get("ack"):
         return receipt["ack"] == value
+    if (
+        live
+        and value.get("result") == "renewed"
+        and pending_renewal(state) == value["command_id"]
+    ):
+        state["outbox"] = []
     receipt["ack"] = copy.deepcopy(value)
     if (
         value.get("result") not in SUCCESS

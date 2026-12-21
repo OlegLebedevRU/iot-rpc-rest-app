@@ -276,6 +276,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 workers.append(_rmq_topology_watchdog)
             scheduler = _schedule()
             workers.append(_remote_input_cleanup_loop)
+            if settings.camera.monotonic_runtime_enabled:
+                from core.camera.reconciliation import checks
+
+                workers.append(checks.listen)
         if settings.camera.monotonic_runtime_enabled:
             from core.camera.changes import listen
 

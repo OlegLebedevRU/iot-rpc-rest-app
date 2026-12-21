@@ -234,7 +234,9 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
     monkeypatch.setattr(settings.camera, "monotonic_runtime_enabled", True)
     schema = "camera_actor_" + uuid4().hex
     engine = create_async_engine(
-        URL, execution_options={"schema_translate_map": {None: schema}}
+        URL,
+        connect_args={"server_settings": {"search_path": schema + ",public"}},
+        execution_options={"schema_translate_map": {None: schema}},
     )
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     store = AuthorityStore(sessions)
@@ -353,6 +355,8 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
         )
         assert isinstance(command, dict)
         assert command["admission_seq"] == 42
+        if native04 == "nominal05":
+            await exercise_notifications(monkeypatch, engine, sessions, schema, command)
         await runtime.submit(sn, "release", {"command_id": command["command_id"]})
         # Reconstruct a legacy row with an unacknowledged command. Its first
         # mutating transaction must preserve the identity and all result IDs.
@@ -473,7 +477,9 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
             current = await store.get(sn)
             assert current["active"]["renewal"]["ack"] == receipt
             event.remove(engine.sync_engine, "before_cursor_execute", trace)
-            assert len(updates) == 4
+            # Enqueue, issue and ACK. Broker confirmation needs no separate write.
+            assert len(updates) == 3
+            assert not current["outbox"]
             assert all("issuer_context" not in sql for sql in updates)
             async with sessions() as session:
                 hot, after = (
@@ -693,3 +699,99 @@ async def test_console_command_recovered_from_committed_events():
         async with engine.begin() as conn:
             await conn.execute(DropSchema(schema, cascade=True, if_exists=True))
         await engine.dispose()
+
+
+async def exercise_notifications(monkeypatch, engine, sessions, schema, command):
+    import importlib.util
+    from pathlib import Path
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from core.camera.reconciliation import CameraChecks
+    from core.models import db_helper
+    from core.models.devices import DeviceConnection, DeviceGauge
+    from sqlalchemy import delete, text, update
+
+    from .test_camera_cadence03 import gauge
+
+    path = next(
+        (Path(__file__).resolve().parents[3] / "alembic/versions").glob(
+            "*0017_camera_changes.py"
+        )
+    )
+    spec = importlib.util.spec_from_file_location("camera_changes", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def migrate(conn):
+        monkeypatch.setattr(module, "op", Operations(MigrationContext.configure(conn)))
+        module.upgrade()
+
+    async with engine.begin() as conn:
+        await conn.execute(text('SET LOCAL search_path = "' + schema + '", public'))
+        for model in (DeviceConnection, DeviceGauge):
+            await conn.run_sync(cast(Table, model.__table__).create)
+        await conn.run_sync(migrate)
+        await conn.execute(
+            insert(DeviceConnection).values(
+                device_id=1, app_connect=True, is_blocked=False
+            )
+        )
+        await conn.execute(
+            insert(DeviceGauge).values(device_id=1, type="84", gauges=gauge())
+        )
+    check = CameraChecks()
+
+    async def wait_for(predicate):
+        async with asyncio.timeout(3):
+            while not predicate():
+                await asyncio.sleep(0.01)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db_helper, "engine", engine)
+        patch.setattr(db_helper, "session_factory", sessions)
+        check.interest.set()
+        task = asyncio.create_task(check.listen())
+        try:
+            await wait_for(lambda: check.online)
+            assert await check.valid(1, command, True)
+            assert 1 in check.entries
+            async with engine.begin() as conn:
+                await conn.execute(update(DeviceConnection).values(is_blocked=True))
+                assert 1 in check.entries
+                await conn.rollback()
+            async with engine.begin() as conn:
+                await conn.execute(
+                    update(DeviceGauge).values(gauges=DeviceGauge.gauges)
+                )
+                await conn.execute(update(DeviceConnection).values(app_connect=True))
+                await conn.execute(
+                    update(CameraAuthority).values(state=CameraAuthority.state)
+                )
+            await asyncio.sleep(0.05)
+            assert 1 in check.entries
+            async with engine.begin() as conn:
+                await conn.execute(update(DeviceConnection).values(is_blocked=True))
+            await wait_for(lambda: 1 not in check.entries)
+            assert not await check.valid(1, command, True)
+            async with engine.begin() as conn:
+                await conn.execute(update(DeviceConnection).values(is_blocked=False))
+            await asyncio.sleep(0.05)
+            assert await check.valid(1, command, True)
+            async with engine.begin() as conn:
+                await conn.execute(
+                    update(CameraAuthority).values(
+                        issuer_context=CameraAuthority.issuer_context
+                    )
+                )
+            await wait_for(lambda: 1 not in check.entries)
+            assert await check.valid(1, command, True)
+            async with engine.begin() as conn:
+                await conn.execute(delete(DeviceGauge))
+            await wait_for(lambda: 1 not in check.entries)
+            assert not await check.valid(1, command, True)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            assert not check.online and not check.entries

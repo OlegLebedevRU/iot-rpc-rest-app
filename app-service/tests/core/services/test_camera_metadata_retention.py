@@ -316,6 +316,12 @@ async def test_live_renew_recheck(environment, monkeypatch, shortfall, delivered
     assert e.sent[before:] == ([renew] if delivered else [])
     if delivered:
         assert renew["expires_at_ms"] - renew["issued_at_ms"] <= 60000 - shortfall
+        assert issuer.pending_renewal(e.store.row.state) == renew["command_id"]
+        await e.runtime.flush(runtime_tests.SN)
+        assert e.sent[before:] == [renew]
+        await e.runtime.pump(runtime_tests.SN)
+        assert e.sent[before:] == [renew]
+        assert runtime_tests.SN not in e.runtime.confirmed
     assert not e.store.row.state["outbox"]
 
 
@@ -397,8 +403,13 @@ async def test_live_receipt_retry_replay_and_rejection(environment, monkeypatch)
     assert second["command_id"] not in state["command_order"] + state["result_order"]
     ack = {k: second[k] for k in ("sn", "command_id", "lease_id", "stream_instance_id")}
     assert not issuer.record_ack(state, {**ack, "result": "started"})
+    assert not issuer.record_ack(
+        state, {**ack, "result": "renewed", "lease_id": str(uuid4())}
+    )
+    assert issuer.pending_renewal(state) == second["command_id"]
     assert issuer.record_ack(state, {**ack, "result": "renewed"})
     assert issuer.record_ack(state, {**ack, "result": "renewed"})
+    assert not state["outbox"]
     third = await renew()
     state = e.store.row.state
     assert not issuer.record_ack(state, {**ack, "result": "renewed"})
@@ -443,3 +454,38 @@ async def test_redis_outage_cannot_advertise_expired_issuer(monkeypatch):
     monkeypatch.setattr(redis_helper, "get_client", lambda: client)
     await heartbeat("fixture")
     assert not await alive("fixture")
+
+
+@pytest.mark.anyio
+async def test_live_check_expires_and_cannot_recache_after_invalidation(monkeypatch):
+    from core.camera.reconciliation import CameraChecks
+
+    check = CameraChecks()
+    key = {"sn": "camera", "lease_id": "lease", "stream_instance_id": "first"}
+    read = AsyncMock(return_value=20)
+    monkeypatch.setattr("core.camera.reconciliation.remaining", read)
+    assert await check.valid(12, key, True)
+    assert not check.entries
+    check.online = True
+    assert await check.valid(12, key, True)
+    assert await check.valid(12, key, True)
+    check.changed(None, 0, "", "13")
+    assert await check.valid(12, key, True)
+    assert read.await_count == 2
+    key["stream_instance_id"] = "second"
+    assert await check.valid(12, key, True)
+    assert read.await_count == 3
+    check.entries[12] = (check.entries[12][0], 0.0)
+
+    async def raced(*_):
+        check.changed(None, 0, "", "12")
+        return 10
+
+    read.side_effect = raced
+    assert await check.valid(12, key, True)
+    assert not check.entries
+    read.side_effect = None
+    read.return_value = 0
+    assert not await check.valid(12, key, True)
+    check.reset()
+    assert not check.online

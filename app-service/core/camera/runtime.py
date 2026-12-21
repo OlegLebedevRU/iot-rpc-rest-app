@@ -20,6 +20,7 @@ from core.camera.runtime_state import (
     CameraMachine,
     archive,
     increase,
+    pending_renewal,
     record_ack,
     renewal,
 )
@@ -99,6 +100,7 @@ class CameraRuntime:
         self.clocks = {}
         self.last_ticks = {}
         self.due = {}
+        self.confirmed: dict[str, str] = {}
         self.owns_issuer = owns_issuer
         self.worker_progress = time.monotonic()
 
@@ -113,6 +115,7 @@ class CameraRuntime:
             self.clocks = {}
             self.last_ticks.clear()
             self.due.clear()
+            self.confirmed.clear()
         return self._owner
 
     async def _poll(
@@ -148,8 +151,8 @@ class CameraRuntime:
                 and not renewal(state, value["command_id"])
             ):
                 return False
-            # Decide and enqueue under one fence. Do not jump queued work,
-            # accept held messages or let a client apply rejection side effects.
+            # The matching ACK may retire a released renewal, never a held
+            # command or a queued barrier. Only the issuer handles rejection.
             if (
                 direct
                 and row.owner
@@ -157,7 +160,9 @@ class CameraRuntime:
                 and row.owner_until > now
                 and state["enrolled"]
                 and not state["jobs"]
-                and not state["outbox"]
+                and (
+                    not state["outbox"] or pending_renewal(state) == value["command_id"]
+                )
             ):
                 if not record_ack(state, value):
                     return False
@@ -243,6 +248,11 @@ class CameraRuntime:
                 self.clocks.pop(sn, None)
                 return
             self.last_ticks[sn] = tick
+            # A lost device ACK is not grounds to resend a broker-confirmed
+            # command. Its receipt remains available for a late ACK or NACK.
+            delivered = self.confirmed.pop(sn, None)
+            if delivered and delivered == pending_renewal(state):
+                state["outbox"] = []
             if row.owner_until is None or row.owner_until <= db_now + timedelta(
                 seconds=5
             ):
@@ -356,6 +366,9 @@ class CameraRuntime:
             if tick < self.last_ticks.get(sn, row.state["last_tick"]):
                 return
             pending = []
+            live_id = pending_renewal(row.state)
+            if live_id and live_id == self.confirmed.get(sn):
+                return
             for entry in row.state["outbox"]:
                 tick = self.monotonic()
                 remaining = entry["deadline"] - tick
@@ -416,6 +429,11 @@ class CameraRuntime:
                     # Hold the durable fence lock through broker confirmation.
                     # No successor owner can claim/advance generation meanwhile.
                     await asyncio.wait_for(self.send(sn, message, remaining), 2)
+                    if live_id:
+                        # Keep the committed outbox intact until the terminal
+                        # ACK (or next issuer turn). No separate UPDATE here.
+                        self.confirmed[sn] = live_id
+                        return
                 except Exception:  # noqa: BLE001
                     # Ambiguous delivery retries identical bytes/ID, still fenced.
                     pending.append(entry)

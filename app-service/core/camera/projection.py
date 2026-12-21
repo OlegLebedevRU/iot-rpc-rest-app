@@ -105,6 +105,47 @@ def _checked_gauge(raw: str) -> None:
     validate_gauge(json.loads(raw))
 
 
+def observed_camera(gauge, native_view, native: bool, media_version: int):
+    camera = None
+    observation = None
+    remaining = 0.0
+    if gauge is not None:
+        try:
+            snapshot = json.dumps(
+                gauge.gauges, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+            )
+            if len(snapshot) > 32768:
+                raise ValueError("invalid_camera_json_bounds")
+            _checked_gauge(snapshot)
+            observed = camera_from_gauge(gauge.gauges, "cam:ip000001")
+            if observed and observed.get("camera_contract_revision") == REVISION:
+                camera = copy.deepcopy(observed)
+            matches = [
+                item
+                for record in gauge.gauges.get("300", [])
+                for item in record.get("450", {}).get("media_observations", [])
+                if item["source_id"] == "cam:ip000001"
+            ]
+            if native and len(matches) == 1:
+                observation = native_view.check("camera_observation", matches[0])
+                if camera:
+                    camera["actual_track"] = None
+            updated = gauge.updated_at
+            if updated.tzinfo is None:
+                updated = updated.replace(tzinfo=UTC)
+            age = (datetime.now(UTC) - updated).total_seconds()
+            if (
+                camera is not None
+                and (not native or observation is not None)
+                and age >= 0
+            ):
+                remaining = (30 if media_version == 3 else 60) - age
+        except ValueError, TypeError, AttributeError, KeyError:
+            camera = None
+            observation = None
+    return camera, observation, remaining
+
+
 async def camera_capability(
     session,
     device_id: int,
@@ -143,43 +184,10 @@ async def camera_capability(
             DeviceGauge.is_deleted.is_(False),
         )
     )
-    camera = None
-    observation = None
-    fresh = False
-    if gauge is not None:
-        try:
-            snapshot = json.dumps(
-                gauge.gauges, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-            )
-            if len(snapshot) > 32768:
-                raise ValueError("invalid_camera_json_bounds")
-            _checked_gauge(snapshot)
-            observed = camera_from_gauge(gauge.gauges, "cam:ip000001")
-            if observed and observed.get("camera_contract_revision") == REVISION:
-                camera = copy.deepcopy(observed)
-            matches = [
-                item
-                for record in gauge.gauges.get("300", [])
-                for item in record.get("450", {}).get("media_observations", [])
-                if item["source_id"] == "cam:ip000001"
-            ]
-            if native and len(matches) == 1:
-                observation = native_view.check("camera_observation", matches[0])
-                if camera:
-                    camera["actual_track"] = None
-            updated = gauge.updated_at
-            if updated.tzinfo is None:
-                updated = updated.replace(tzinfo=UTC)
-            fresh = (
-                camera is not None
-                and (not native or observation is not None)
-                and 0
-                <= (datetime.now(UTC) - updated).total_seconds()
-                <= (30 if media_version == 3 else 60)
-            )
-        except ValueError, TypeError, AttributeError, KeyError:
-            camera = None
-            observation = None
+    camera, observation, remaining = observed_camera(
+        gauge, native_view, native, media_version
+    )
+    fresh = remaining > 0
     source = observation if native else camera
     actual_track = source.get("actual_track") if source else None
     reason = (

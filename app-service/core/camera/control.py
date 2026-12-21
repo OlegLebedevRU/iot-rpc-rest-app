@@ -5,35 +5,36 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import time
 from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import HTTPException
-from pydantic import BaseModel, RootModel, model_validator, UUID4
+from pydantic import UUID4, BaseModel, RootModel, model_validator
 
 from core.camera.contract import REVISION
+from core.camera.media import CameraEpoch
 from core.camera.native_contract import (
+    CADENCE,
+    CADENCE02,
+    CADENCE03,
+    MEDIA3,
     MEDIA11,
     MEDIA12,
     MEDIA13,
     MEDIA14,
-    MEDIA3,
-    CADENCE,
-    SELECTED,
-    SELECTED3,
     SELECTED4,
     SELECTED5,
-    CADENCE02,
-    CADENCE03,
-    modern_selection,
-    validate_media,
     selection_for_descriptor,
+    validate_media,
 )
-from core.camera.media import CameraEpoch
 from core.camera.producer import start_command, stop_command
 from core.camera.projection import camera_capability
+from core.camera.runtime_wire import CameraRuntimeCommand
 from core.remote_input.video_control import LIVE, video_control
+
+log = logging.getLogger(__name__)
 
 
 class CameraStart(RootModel[dict[str, Any]]):
@@ -109,26 +110,28 @@ class CameraStateView(BaseModel):
         )
 
 
+# Pydantic discriminators specialize the wire literals per revision while
+# keeping isinstance(view, CameraStateView12) valid for every media v3 view.
 class CameraStateView11(CameraStateView):
-    camera_contract_revision: Literal["siplite-camera/1.1.0"] = MEDIA11
+    camera_contract_revision: Literal["siplite-camera/1.1.0"] = MEDIA11  # pyright: ignore[reportIncompatibleVariableOverride]
     cadence_revision: Literal["camera-cadence/0.1.0-proposed"] = CADENCE
 
 
 class CameraStateView12(CameraStateView11):
-    camera_contract_revision: Literal["siplite-camera/1.2.0"] = MEDIA12
+    camera_contract_revision: Literal["siplite-camera/1.2.0"] = MEDIA12  # pyright: ignore[reportIncompatibleVariableOverride]
     contract_version: Literal[3] = 3
     media_contract_revision: Literal["l4-media/3.0.0"] = MEDIA3
     media_clock_id: UUID4
 
 
 class CameraStateView13(CameraStateView12):
-    camera_contract_revision: Literal["siplite-camera/1.3.0"] = MEDIA13
-    cadence_revision: Literal["camera-cadence/0.2.0-proposed"] = CADENCE02
+    camera_contract_revision: Literal["siplite-camera/1.3.0"] = MEDIA13  # pyright: ignore[reportIncompatibleVariableOverride]
+    cadence_revision: Literal["camera-cadence/0.2.0-proposed"] = CADENCE02  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
 class CameraStateView14(CameraStateView12):
-    camera_contract_revision: Literal["siplite-camera/1.4.0"] = MEDIA14
-    cadence_revision: Literal["camera-cadence/0.3.0-proposed"] = CADENCE03
+    camera_contract_revision: Literal["siplite-camera/1.4.0"] = MEDIA14  # pyright: ignore[reportIncompatibleVariableOverride]
+    cadence_revision: Literal["camera-cadence/0.3.0-proposed"] = CADENCE03  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
 def epoch_of(record: dict) -> CameraEpoch:
@@ -223,8 +226,8 @@ class CameraControl:
         readiness_nonce: str | None = None,
         selected: dict | None = None,
     ) -> dict:
-        await self.reconcile(lease.sn, service, send)
         from core.camera.media_clock import camera_media_clock
+        from core.camera.runtime import camera_runtime
 
         modern = payload.get("contract_version") == 3
         media_lease = await camera_media_clock.export(lease) if modern else None
@@ -255,23 +258,26 @@ class CameraControl:
                 else {}
             ),
         )
-        if not view.producer_adapter["ready"]:
+        if not view.producer_adapter["ready"] or view.camera is None:
             raise HTTPException(409, view.producer_adapter["reason"])
         current_ms = int(time.time() * 1000)
+        observed = (
+            {
+                "observation": getattr(view, "camera_observation", None),
+                "selection": selection,
+            }
+            if native
+            else {}
+        )
         command = start_command(
             epoch,
             view.camera,
-            media_lease.coordinate_now_ms if modern else current_ms,
-            **(
-                {"observation": view.camera_observation, "selection": selection}
-                if native
-                else {}
-            ),
+            media_lease.coordinate_now_ms if media_lease is not None else current_ms,
+            **observed,
         )
         from core.config import settings
 
         if settings.camera.monotonic_runtime_enabled:
-            from core.camera.runtime import camera_runtime
             from core.camera.runtime_admission import configuration
 
             durable = await camera_runtime.store.get(lease.sn)
@@ -283,16 +289,14 @@ class CameraControl:
                     view.camera,
                     epoch.start["descriptor"],
                     configured["binding"]["physical_camera_mac"],
-                    **(
-                        {"observation": view.camera_observation, "selection": selection}
-                        if native
-                        else {}
-                    ),
+                    **observed,
                 )
                 if actual != configured:
                     raise HTTPException(409, "camera_physical_binding_changed")
             elif monotonic:
                 raise HTTPException(409, "camera_binding_not_prepared")
+        # Reject incompatible callers before touching an existing publisher.
+        await self.reconcile(lease.sn, service, send)
         # PIN belongs only to BFF/media. Do not retain or send it to firmware.
         stored_start = epoch.start
         stored_start.pop("pin", None)
@@ -335,7 +339,7 @@ class CameraControl:
                     else ""
                 ),
             }
-            if modern:
+            if media_lease is not None:
                 record["media_clock_id"] = media_lease.media_clock_id
             if native:
                 record["selection"] = selection
@@ -392,41 +396,38 @@ class CameraControl:
                     - media_lease.coordinate_now_ms
                 )
                 / 1000
-                if modern
+                if media_lease is not None
                 else stored_start["lease_expires_at"] - time.time()
             ),
         )
         try:
             if timeout <= 0:
                 raise ValueError("camera_lease_expired")
+            future = None
             if monotonic:
-                from core.camera.runtime import camera_runtime
-
                 command = await camera_runtime.command(
                     "start", epoch, lease, readiness_nonce
                 )
-            future = (
-                None
-                if monotonic
-                else await service.pending.register(
+            else:
+                future = await service.pending.register(
                     command.command_id,
                     lease.lease_id,
                     lease.sn,
                     "stream_start",
                     timeout_sec=timeout,
                 )
-            )
             await asyncio.wait_for(
                 send(
                     lease.sn, command, ttl_ms=max(1, command.expires_at_ms - current_ms)
                 ),
                 timeout=5,
             )
-            ack = (
-                await camera_runtime.wait_ack(command, timeout)
-                if monotonic
-                else await asyncio.wait_for(future, timeout=timeout)
-            )
+            if isinstance(command, CameraRuntimeCommand):
+                ack = await camera_runtime.wait_ack(command, timeout)
+            elif future is not None:
+                ack = await asyncio.wait_for(future, timeout=timeout)
+            else:
+                raise ValueError("camera_start_unconfirmed")
             if (
                 ack.result not in ("started", "already_running")
                 or ack.stream_instance_id != command.stream_instance_id
@@ -449,7 +450,7 @@ class CameraControl:
                             "admission_seq": command.root["admission_seq"],
                         }
                     }
-                    if monotonic
+                    if isinstance(command, CameraRuntimeCommand)
                     else {}
                 ),
             )
@@ -475,7 +476,10 @@ class CameraControl:
                     send(lease.sn, command_stop, ttl_ms=5000), timeout=5
                 )
             except Exception:
-                pass  # Both firmware and media retain the authoritative deadline.
+                log.warning(
+                    "Camera STOP after failed START was not confirmed, relying on lease expiry",
+                    exc_info=True,
+                )
             raise
 
     async def stop(self, service, lease, payload: dict, send) -> dict:
@@ -500,12 +504,16 @@ class CameraControl:
                     epoch, state="stopped", result="stopped", reason="lease_invalid"
                 )
                 await self.clear_lease(service, epoch)
-                return await self.record(lease.sn)
+                command = None
         else:
             command = stop_command(epoch, int(time.time() * 1000))
-        await asyncio.wait_for(send(lease.sn, command, ttl_ms=5000), timeout=5)
+        if command is not None:
+            await asyncio.wait_for(send(lease.sn, command, ttl_ms=5000), timeout=5)
         # Wait for terminal evidence/watchdog; publication is not STOP completion.
-        return await self.record(lease.sn)
+        current = await self.record(lease.sn)
+        if current is None:
+            raise HTTPException(409, "camera_epoch_replaced")
+        return current
 
     async def event(self, sn: str, event, service) -> bool:
         record = await self.record(sn)
@@ -569,70 +577,16 @@ class CameraControl:
                     or lease.scope != "stream"
                     or str(lease.stream_instance_id) != identity["stream_instance_id"]
                 )
-                if not orphan and record.get("admission_revision"):
-                    from core.camera.runtime import camera_runtime
-                    from core.camera.runtime_admission import configuration
-                    from core.models import db_helper
+                if (
+                    lease is not None
+                    and not orphan
+                    and record.get("admission_revision")
+                ):
+                    from core.camera.reconciliation import checks
 
-                    durable = await camera_runtime.store.get(sn)
-                    configured = durable.get("configured")
-                    selection = configured.get("selection") if configured else None
-                    async with db_helper.session_factory() as session:
-                        view = await camera_capability(
-                            session,
-                            lease.device_id,
-                            authorized_sn=sn,
-                            **(
-                                {
-                                    "native": True,
-                                    "media_version": (
-                                        3 if modern_selection(selection) else 2
-                                    ),
-                                    **(
-                                        {
-                                            "camera_revision": selection[
-                                                "camera_contract_revision"
-                                            ]
-                                        }
-                                        if selection in (SELECTED4, SELECTED5)
-                                        else {}
-                                    ),
-                                }
-                                if selection
-                                in (SELECTED, SELECTED3, SELECTED4, SELECTED5)
-                                else {}
-                            ),
-                        )
-                    try:
-                        orphan = (
-                            not view.main_app_online
-                            or not view.fresh
-                            or not configured
-                            or configuration(
-                                view.camera,
-                                configured["descriptor"],
-                                configured["binding"]["physical_camera_mac"],
-                                **(
-                                    {
-                                        "observation": view.camera_observation,
-                                        "selection": selection,
-                                    }
-                                    if selection
-                                    in (SELECTED, SELECTED3, SELECTED4, SELECTED5)
-                                    else {}
-                                ),
-                            )
-                            != configured
-                            or (
-                                durable["active"] is None
-                                and (
-                                    record["state"] == "running"
-                                    or durable["ready"] is None
-                                )
-                            )
-                        )
-                    except ValueError, TypeError:
-                        orphan = True
+                    orphan = not await checks.valid(
+                        lease.device_id, identity, record["state"] == "running"
+                    )
 
         def retire(document):
             record = document.get("camera_stream")
@@ -646,8 +600,9 @@ class CameraControl:
             return False
         epoch = epoch_of(record)
         await self.clear_lease(service, epoch)
-        from core.remote_input.schemas import CtlStreamEvent
         from datetime import UTC, datetime
+
+        from core.remote_input.schemas import CtlStreamEvent
 
         await service.presence.notify_video_event(
             CtlStreamEvent(
@@ -667,7 +622,10 @@ class CameraControl:
                 command = stop_command(epoch, int(time.time() * 1000))
             await asyncio.wait_for(send(sn, command, ttl_ms=5000), timeout=5)
         except Exception:
-            pass
+            log.warning(
+                "Camera STOP during cleanup failed, relying on lease expiry",
+                exc_info=True,
+            )
         return True
 
     async def cleanup(self, service, send) -> None:
