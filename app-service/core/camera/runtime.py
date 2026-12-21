@@ -608,21 +608,12 @@ class CameraRuntime:
     async def publish(sn: str, message: dict, ttl_ms: int) -> None:
         if type(ttl_ms) is not int or not 0 < ttl_ms <= 60000:
             raise ValueError("camera_transport_ttl_invalid")
-        from core.topologys.declare import topic_publisher
+        from core.remote_input.publisher import publish_ctl
 
         correlation = message.get(
             "command_id", message.get("enrollment_id", message.get("readiness_nonce"))
         )
-        await topic_publisher.publish(
-            routing_key=f"{settings.rmq.prefix_srv}.{sn}.{settings.rmq.suffix_control}",
-            message=message,
-            correlation_id=UUID(correlation),  # pyright: ignore[reportArgumentType]
-            # RabbitMQ maps AMQP persistent delivery to MQTT QoS1. aio-pika's
-            # numeric expiration is seconds; retain the original remaining ms.
-            persist=True,
-            expiration=timedelta(milliseconds=ttl_ms),
-            headers={"correlationData": correlation, "ctl_type": message["type"]},
-        )
+        await publish_ctl(sn, message, UUID(str(correlation)), ttl_ms, reliable=True)
 
 
 # HTTP/MQTT ingress workers only enqueue and await durable results. They must

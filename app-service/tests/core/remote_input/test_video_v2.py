@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -1921,7 +1921,8 @@ async def test_cold_desktop_inventory_window_and_immediate_memory_hit(
         assert query.expires_at_ms - query.issued_at_ms == budget
         assert kwargs["ttl_ms"] == budget
         await send_ctl_command(sn, query, **kwargs)
-        assert broker.call_args.kwargs["expiration"] == budget
+        assert broker.call_args.kwargs["expiration"] == timedelta(milliseconds=budget)
+        assert broker.call_args.kwargs["persist"] is True
         assert broker.call_args.kwargs["correlation_id"] == query.command_id
         clock += 31000 if budget == 35000 else 9500
         if budget == 35000:

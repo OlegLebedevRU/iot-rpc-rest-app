@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from typing import Any
 
 from core.config import settings
-from core.logging_config import setup_module_logger
 from core.remote_input.schemas import (
     CtlLeaseRenew,
     InventoryGetCommand,
@@ -16,8 +16,6 @@ from core.remote_input.schemas import (
     StreamStopCommand,
 )
 from core.topologys.declare import topic_publisher
-
-log = setup_module_logger(__name__, "remote_input.log")
 
 CtlCommand = (
     PointerMoveCommand
@@ -78,26 +76,25 @@ async def send_ctl_command(
         )
 
     corr_id = getattr(command, "command_id", getattr(command, "cmd_id", None))
-    corr_id_str = str(corr_id) if corr_id is not None else None
-
-    routing_key = f"{settings.rmq.prefix_srv}.{sn}.{settings.rmq.suffix_control}"
-    headers = {
-        "correlationData": corr_id_str or "",
-        "ctl_type": command.type,
-    }
-
-    log.debug(
-        "Publishing ctl command: routing_key=%s command_id=%s type=%s expiration=%s",
-        routing_key,
-        corr_id_str,
-        command.type,
-        ttl_ms,
+    await publish_ctl(
+        sn, message_dict, corr_id, ttl_ms, reliable=message_dict.get("v") == 2
     )
 
+
+async def publish_ctl(
+    sn: str, message: dict, correlation: Any, ttl_ms: int, *, reliable: bool
+) -> None:
+    """AMQP persistence selects MQTT QoS 1. Numeric aio-pika TTLs are seconds."""
+    if type(ttl_ms) is not int or ttl_ms <= 0:
+        raise ValueError("invalid_ctl_ttl")
     await topic_publisher.publish(
-        routing_key=routing_key,
-        message=message_dict,
-        correlation_id=corr_id,
-        expiration=ttl_ms,
-        headers=headers,
+        routing_key=f"{settings.rmq.prefix_srv}.{sn}.{settings.rmq.suffix_control}",
+        message=message,
+        correlation_id=correlation,
+        persist=reliable,
+        expiration=timedelta(milliseconds=ttl_ms),
+        headers={
+            "correlationData": str(correlation or ""),
+            "ctl_type": message["type"],
+        },
     )

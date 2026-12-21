@@ -408,7 +408,10 @@ async def test_publisher_send_ctl_command():
         kwargs = mock_pub.call_args.kwargs
         assert kwargs["routing_key"] == "srv.SN9999.ctl"
         assert kwargs["correlation_id"] == cid
-        assert kwargs["expiration"] == 5000
+        from datetime import timedelta
+
+        assert kwargs["expiration"] == timedelta(seconds=5)
+        assert kwargs["persist"] is False
         assert kwargs["headers"] == {
             "correlationData": str(cid),
             "ctl_type": "mouse_click",
