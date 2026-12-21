@@ -153,6 +153,27 @@ class CameraMachine:
         self, action: str, value: dict, *, renewal_id: str | None = None
     ) -> dict | bool:
         self.expire()
+        if action == "configure_wake":
+            config = value["configuration"]
+            if (
+                config.get("selection") != SELECTED5
+                or value["boot_id"] in self.s["retired"]
+            ):
+                raise ValueError("camera_wake_not_negotiated")
+            changed = self.s["configured"] != config
+            result = self.apply("configure", config)
+            if changed:
+                self.emit(
+                    {
+                        "type": "camera_enrollment_wake_v1",
+                        "sn": value["sn"],
+                        "boot_id": value["boot_id"],
+                        "issuer_epoch": self.s["epoch"],
+                        "command_id": config["descriptor"]["descriptor_revision"],
+                    },
+                    self.now + 2000,
+                )
+            return result
         if action == "configure":
             if self.s["active"]:
                 raise ValueError("camera_busy_stream")

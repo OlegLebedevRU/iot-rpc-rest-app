@@ -1,5 +1,20 @@
 # 🗺️ MQTT · Карта топиков
 
+### Запуск регистрации камеры по запросу
+
+Для media 3 и камеры 1.4 агент main_app может опубликовать в gauge 84 поле
+`450.cameras[].enrollment_wake_v1` с каноническим boot UUID4. Только для такого
+агента подготовка нового дескриптора помещает в outbox одно сообщение
+`camera_enrollment_wake_v1` на `srv/{SN}/ctl` с QoS 1, без retain, TTL 2 с.
+Поля сообщения — type, sn, boot_id, issuer_epoch и command_id (descriptor_revision).
+Correlation Data равна command_id. Агент игнорирует дубликат, отвергает чужой
+boot и не прерывает готовность или активный поток. Он отправляет обычный hello
+0.5 со свежим enrollment_id и соответствующей Correlation Data на `dev/{SN}/ctl`.
+Offer должен совпасть с descriptor_revision и issuer_epoch. Подготовка ждёт
+зафиксированный proof до 2,5 с. Сигнал не разрешает START и не заменяет readiness.
+Без поля сохраняется прежняя регистрация по инициативе агента.
+
+
 > `dev/<SN>/<action>` — от устройства; `srv/<SN>/<action>` — к устройству. SN соответствует CN сертификата.
 
 [← Документация](README.md) · [RPC](mqtt-rpc-protocol.md) · [События](event-protocol-mqtt.md)

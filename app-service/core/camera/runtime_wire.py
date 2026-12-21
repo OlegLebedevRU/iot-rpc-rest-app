@@ -127,6 +127,20 @@ def wire(value) -> None:
 
 def validate(message: dict) -> dict:
     bounded_json(message, 4096, 8)
+    # Outbound hint only, outside the fixed enrollment 0.5 message family.
+    if message.get("type") == "camera_enrollment_wake_v1":
+        from core.camera.authority_state import uuid4
+
+        if (
+            set(message) != {"type", "sn", "boot_id", "issuer_epoch", "command_id"}
+            or not isinstance(message["sn"], str)
+            or not 1 <= len(message["sn"]) <= 128
+            or not all(
+                uuid4(message[k]) for k in ("issuer_epoch", "command_id", "boot_id")
+            )
+        ):
+            raise ValueError("invalid_camera_wake")
+        return message
     if message.get("quality_revision") is not None:
         from core.camera.quality_contract import CameraQualitySet
 

@@ -685,9 +685,11 @@ async def get_video_lease(
             raise HTTPException(409, str(exc)) from None
         if include_video:
             return CameraStartContext(
-                media_channel="camera"
-                if getattr(lease, "media_channel", "exclusive") == "camera"
-                else None,
+                media_channel=(
+                    "camera"
+                    if getattr(lease, "media_channel", "exclusive") == "camera"
+                    else None
+                ),
                 **authority.model_dump(),
                 video_state=await _optional_video_state(lease, request),
             )
@@ -1791,6 +1793,28 @@ def _configuration(view, request, descriptor, mac) -> dict:
     return configuration(view.camera, descriptor, mac, **options)
 
 
+async def _wait_enrolled(runtime, sn, boot, configured):
+    """Hints wake reads, only the matching committed proof completes prepare."""
+    from core.camera import changes
+
+    deadline = asyncio.get_running_loop().time() + 2.5
+    while True:
+        event = changes.subscribe(sn)
+        state = await runtime.store.get(sn)
+        if state["configured"] != configured:
+            raise ValueError("camera_preparation_replaced")
+        if state["enrolled"]:
+            if state["boot"] != boot:
+                raise ValueError("camera_boot_changed")
+            return
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise HTTPException(504, "camera_enrollment_timeout")
+        # A lost hint costs one final authoritative read. No periodic DB polling.
+        with suppress(TimeoutError):
+            await asyncio.wait_for(event.wait(), remaining)
+
+
 @router.post("/devices/{sn}/camera/admission/prepare")
 async def prepare_camera_admission(
     sn: str,
@@ -1808,7 +1832,22 @@ async def prepare_camera_admission(
         configured = _configuration(
             view, request, body.descriptor, body.physical_camera_mac
         )
-        result = await camera_runtime.submit(sn, "configure", configured)
+        boot = (view.camera or {}).get("enrollment_wake_v1")
+        if boot is not None and request.headers.get("X-L4-Camera-Contract") == MEDIA14:
+            from core.camera.authority_state import uuid4
+
+            if not uuid4(boot):
+                raise ValueError("camera_wake_boot_invalid")
+            # This dependency only reads the gauge. Release its connection before MQTT.
+            await session.close()
+            result = await camera_runtime.submit(
+                sn,
+                "configure_wake",
+                {"sn": sn, "boot_id": boot, "configuration": configured},
+            )
+            await _wait_enrolled(camera_runtime, sn, boot, configured)
+        else:
+            result = await camera_runtime.submit(sn, "configure", configured)
         if not isinstance(result, dict):
             raise HTTPException(409, "camera_configuration_invalid")
         return result
