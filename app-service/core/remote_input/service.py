@@ -121,6 +121,12 @@ def _delivery_status(result: str) -> Literal["injected", "nack", "unconfirmed"]:
     return "nack" if result == "nack" else "unconfirmed"
 
 
+class DesktopCheckpoint(video_wire.LeaseRenew):
+    """Only negotiated media_channels_v1 agents receive this extension."""
+
+    receipt: Literal[True] = True
+
+
 class RemoteInputService:
     def __init__(
         self,
@@ -406,7 +412,9 @@ class RemoteInputService:
             start = video_state["start"]
             current_ms = int(time.time() * 1000)
             deadline = int(touched.expires_at.timestamp() * 1000)
-            command = video_wire.LeaseRenew(
+            checkpoint = wait_ack and touched.media_channel == "desktop"
+            factory = DesktopCheckpoint if checkpoint else video_wire.LeaseRenew
+            command = factory(
                 v=2,
                 type="lease_renew",
                 command_id=str(uuid4()),
@@ -419,12 +427,45 @@ class RemoteInputService:
                 expires_at_ms=min(current_ms + 5000, deadline),
                 lease_expires_at_ms=deadline,
             )
-            await send_ctl_command(
-                touched.sn, command, ttl_ms=command.expires_at_ms - current_ms
+            receipt = (
+                await self.pending.register(
+                    command_id=UUID(command.command_id),
+                    lease_id=touched.lease_id,
+                    sn=touched.sn,
+                    cmd_type="desktop_checkpoint",
+                    timeout_sec=timeout_sec or 2.0,
+                )
+                if checkpoint
+                else None
             )
-
-            await video_control.store.retain(touched.sn, start, ttl_sec)
-            return self._build_lease_response(touched, renew_status="server_accepted")
+            try:
+                await send_ctl_command(
+                    touched.sn, command, ttl_ms=command.expires_at_ms - current_ms
+                )
+                await video_control.store.retain(touched.sn, start, ttl_sec)
+                if receipt is None:
+                    return self._build_lease_response(
+                        touched, renew_status="server_accepted"
+                    )
+                try:
+                    ack = await receipt
+                except TimeoutError:
+                    return self._build_lease_response(
+                        touched, "terminal_timeout", False
+                    )
+                if (
+                    ack.result != "renewed"
+                    or ack.applied_deadline_ms != deadline
+                    or ack.stream_instance_id != touched.stream_instance_id
+                    or str(ack.stream_instance_id) != command.stream_instance_id
+                ):
+                    return self._build_lease_response(touched, "terminal_nack", False)
+                return self._build_lease_response(
+                    touched, "terminal_applied", True, deadline
+                )
+            finally:
+                if receipt is not None:
+                    receipt.cancel()
 
         camera_record = document.get("camera_stream")
         if camera_record and (

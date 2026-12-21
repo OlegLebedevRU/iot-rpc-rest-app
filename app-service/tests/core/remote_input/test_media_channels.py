@@ -44,3 +44,81 @@ async def test_two_view_only_channels_one_owner(first, second):
     assert await registry.get_active("DUAL", first) is None
     assert await registry.get_active("DUAL", second) is b
     assert await registry.touch(b.lease_id, 60)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reply", ["valid", "stale", "missing"])
+async def test_desktop_checkpoint_only_accepts_current_deadline(monkeypatch, reply):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from core.remote_input import service
+    from core.remote_input.mqtt_bridge import handle_device_ctl_message
+    from core.remote_input.pending import PendingCommandRegistry
+
+    registry = LeaseRegistry()
+    pending = PendingCommandRegistry()
+    srv = service.RemoteInputService(leases=registry, pending=pending)
+    lease = await registry.acquire(
+        sn="DUAL",
+        device_id=42,
+        org_id=1,
+        owner_user_id="a",
+        owner_role="3",
+        owner_session_id="browser",
+        scope="stream",
+        ttl_sec=60,
+        media_channel="desktop",
+    )
+    lease.stream_instance_id = uuid4()
+    lease.camera_scoped = False
+    start = {
+        "lease_id": str(lease.lease_id),
+        "stream_instance_id": str(lease.stream_instance_id),
+        "agent_instance_id": str(uuid4()),
+        "descriptor": {"descriptor_revision": str(uuid4())},
+    }
+    store = service.video_control.store
+    monkeypatch.setattr(
+        store,
+        "get",
+        AsyncMock(return_value={"stream": {"state": "running", "start": start}}),
+    )
+    monkeypatch.setattr(store, "retain", AsyncMock())
+    sent = []
+
+    async def send(sn, cmd, ttl_ms):
+        sent.append(cmd.model_dump(mode="json"))
+        if "receipt" not in sent[-1] or reply == "missing":
+            return
+        ack = {
+            "v": 1,
+            "type": "ack",
+            "code": "media_channels_v1",
+            "result": "renewed",
+            "sn": sn,
+            "command_id": cmd.command_id,
+            "lease_id": cmd.lease_id,
+            "stream_instance_id": cmd.stream_instance_id,
+            "applied_deadline_ms": cmd.lease_expires_at_ms - int(reply == "stale"),
+        }
+
+        async def deliver(payload, key):
+            return await handle_device_ctl_message(
+                routing_key=f"dev.{sn}.ctl",
+                payload=payload,
+                correlation_id=key,
+                cmd_registry=pending,
+            )
+
+        assert not await deliver(ack, str(uuid4()))
+        assert not await deliver(dict(ack, lease_id=str(uuid4())), cmd.command_id)
+        assert await deliver(ack, cmd.command_id)
+
+    monkeypatch.setattr(service, "send_ctl_command", send)
+    assert (await srv.keepalive_lease(lease.lease_id)).terminal_healthy is None
+    assert "receipt" not in sent[-1]
+    result = await srv.keepalive_lease(lease.lease_id, wait_ack=True, timeout_sec=0.15)
+    assert sent[-1]["receipt"] is True
+    assert result.terminal_healthy is (reply == "valid")
+    assert not pending._pending

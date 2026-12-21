@@ -65,6 +65,14 @@ class PendingCommandRegistryProtocol(Protocol):
     ) -> int: ...
 
 
+def desktop_receipt(ack: CtlAck | CtlNack) -> bool:
+    return (
+        isinstance(ack, CtlAck)
+        and ack.result == "renewed"
+        and ack.code == "media_channels_v1"
+    )
+
+
 class PendingCommandRegistry:
     """One event loop owns the futures. Only route metadata has a Redis TTL."""
 
@@ -89,6 +97,8 @@ class PendingCommandRegistry:
         if (
             not cmd
             or cmd.sn != ack.sn
+            or (cmd.cmd_type == "desktop_checkpoint") != desktop_receipt(ack)
+            or (desktop_receipt(ack) and ack.lease_id is None)
             or (ack.lease_id is not None and ack.lease_id != cmd.lease_id)
         ):
             return False
@@ -115,9 +125,12 @@ class PendingCommandRegistry:
         if not self.forward:
             return self._deliver(ack)
         client = redis_helper.get_client()
-        route, active = await client.mget(
-            f"app1:ctl:{ack.command_id}", f"l4d:lease:active:{ack.sn}"
-        )
+        key = f"l4d:lease:active:{ack.sn}"
+        if desktop_receipt(ack):
+            if ack.lease_id is None:
+                return False
+            key += ":desktop"
+        route, active = await client.mget(f"app1:ctl:{ack.command_id}", key)
         if not isinstance(route, str) or not route:
             return False
         channel, lease, sn = route.split("|", 2)

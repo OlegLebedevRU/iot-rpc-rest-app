@@ -14,6 +14,7 @@ from core.remote_input.leases import (
 )
 from core.remote_input.pending import (
     PendingCommandRegistryProtocol,
+    desktop_receipt,
     pending_registry,
 )
 from core.remote_input.presence import (
@@ -261,6 +262,11 @@ async def handle_device_ctl_message(
                     envelope.sn,
                 )
                 return False
+
+            if desktop_receipt(envelope):
+                return correlation_id == str(
+                    envelope.command_id
+                ) and await cmd_registry.reply(envelope)
 
             from core.remote_input.runtime_quality import runtime_quality
 
