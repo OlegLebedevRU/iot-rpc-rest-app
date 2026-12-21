@@ -22,6 +22,7 @@ from redis.exceptions import WatchError
 from core.config import settings
 from core.redis_helper import redis_helper
 from core.remote_input import video_models as wire
+from core.remote_input.media_session import LIVE, MediaSession
 from core.remote_input.schemas import CtlStreamEvent, StreamState
 from core.signals import Signals, wait
 
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
 SERVER_EPOCH = str(uuid4())
 _video = Signals()
 VIDEO_CHANNEL = "app1.video.changed"
-LIVE = ("starting", "running", "stopping")
+
 LIVE_VIDEO = "l4d:cleanup:video"
 
 
@@ -365,27 +366,32 @@ class VideoControl:
             return None
         return lease
 
-    async def reconcile(self, sn: str, service: Any, send: Any) -> bool:
-        """Retire only a LIVE epoch whose publisher lease lost authority."""
+    async def retire_invalid(self, sn, field, valid):
+        """Fence expiry, recovery and a concurrent replacement under the same WATCH."""
         orphan = False
 
-        async def guard(pipe: Any, doc: dict[str, Any]) -> None:
+        async def guard(pipe, doc):
             nonlocal orphan
-            state = doc.get("stream")
-            orphan = bool(
-                state
-                and state["state"] in LIVE
-                and await self.publisher_lease(service, state["start"], pipe) is None
+            orphan = _live(doc, field) and not await valid(pipe, doc[field])
+
+        def retire(doc):
+            if not orphan or not _live(doc, field):
+                return None
+            record = doc[field]
+            record.update(state="stopped", result="stopped", reason="lease_invalid")
+            return record
+
+        return await self.store.change(sn, retire, guard=guard)
+
+    async def reconcile(self, sn: str, service: Any, send: Any) -> bool:
+        """Retire only a LIVE epoch whose publisher lease lost authority."""
+
+        async def valid(pipe, record):
+            return (
+                await self.publisher_lease(service, record["start"], pipe) is not None
             )
 
-        def retire(doc: dict[str, Any]) -> dict[str, Any] | None:
-            if not orphan:
-                return None
-            state = doc["stream"]
-            state.update(state="stopped", result="stopped", reason="lease_invalid")
-            return state
-
-        state = await self.store.change(sn, retire, guard=guard)
+        state = await self.retire_invalid(sn, "stream", valid)
         if state is None:
             return False
         await self.clear_lease(service, sn, state)
@@ -1269,30 +1275,23 @@ class VideoControl:
     ) -> bool:
         if lease.stream_contract_version != 2:
             return False
-        document = await self.store.get(lease.sn)
-        camera_record = document.get("camera_stream")
-        if camera_record and camera_record["start"]["lease_id"] == str(lease.lease_id):
+        session = MediaSession.select(await self.store.get(lease.sn), lease)
+        if not session:
+            return False
+        if session.camera:
             from core.camera.control import camera_control, epoch_of
 
-            epoch = epoch_of(camera_record)
-            if (
-                lease.stream_instance_id is not None
-                and str(lease.stream_instance_id)
-                != epoch.identity["stream_instance_id"]
-            ):
-                return False
             await camera_control.stop(
-                None, lease, {**epoch.identity, "reason": reason}, send
+                None,
+                lease,
+                {**epoch_of(session.record).identity, "reason": reason},
+                send,
+                session=session,
             )
             return True
-        state = document.get("stream")
-        if not state or state["start"]["lease_id"] != str(lease.lease_id):
-            return False
-        if (
-            lease.stream_instance_id is not None
-            and str(lease.stream_instance_id) != state["start"]["stream_instance_id"]
-        ):
-            return False
+        return await self.stop_desktop(lease, session.record, send, reason, presence)
+
+    async def stop_desktop(self, lease, state, send, reason, presence):
         if state["state"] in LIVE:
             changed = await self.finish(
                 lease.sn, state["start"]["stream_instance_id"], "stopped", reason
@@ -1326,19 +1325,47 @@ class VideoControl:
     async def stop(
         self,
         service: Any,
-        command: wire.Stop,
+        command: wire.Stop | dict,
         org_id: int,
         user: str,
         session: str,
         send: Any,
         superuser: bool = False,
-    ) -> dict[str, Any]:
-        lease = await self.authorize(
-            service, UUID(command.lease_id), org_id, user, session, superuser
+        *,
+        validate: Callable[[MediaSession], None] | None = None,
+    ) -> MediaSession:
+        camera = isinstance(command, dict)
+        lease_id = UUID(
+            command["lease_id"] if isinstance(command, dict) else command.lease_id
         )
-        state = (await self.store.get(lease.sn)).get("stream")
-        if not state or command.sn != lease.sn:
+        lease = await self.authorize(
+            service,
+            lease_id,
+            org_id,
+            user,
+            session,
+            not camera and superuser,
+            require_active=not camera,
+        )
+        target = MediaSession.select(await self.store.get(lease.sn), lease)
+        if not target or target.camera != camera:
             reject("lease_mismatch")
+        if validate:
+            validate(target)
+        if (
+            camera and target.record.get("admission_revision")
+        ) or lease.media_channel == "desktop":
+            send = target.stop_sender(service, lease, send)
+        if isinstance(command, dict):
+            from core.camera.control import camera_control
+
+            target.record = await camera_control.stop(
+                service, lease, command, send, session=target
+            )
+            return target
+        if command.sn != lease.sn:
+            reject("lease_mismatch")
+        state = target.record
         start = state["start"]
         if (
             any(
@@ -1352,10 +1379,13 @@ class VideoControl:
             reject("invalid_payload", 400)
         if not command.issued_at_ms <= now_ms() < command.expires_at_ms:
             reject("expired", 410)
-        await self.stop_for_lease(lease, send, "user_requested", service.presence)
+        await self.stop_desktop(lease, state, send, "user_requested", service.presence)
         await self.clear_lease(service, lease.sn, state)
-        current = (await self.store.get(lease.sn))["stream"]
-        return current
+        current = (await self.store.get(lease.sn)).get("stream")
+        if not current or current["start"] != start:
+            reject("stream_mismatch")
+        target.record = current
+        return target
 
 
 video_control = VideoControl()

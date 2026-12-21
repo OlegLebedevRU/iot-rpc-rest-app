@@ -116,9 +116,69 @@ async def test_desktop_checkpoint_only_accepts_current_deadline(monkeypatch, rep
         assert await deliver(ack, cmd.command_id)
 
     monkeypatch.setattr(service, "send_ctl_command", send)
-    assert (await srv.keepalive_lease(lease.lease_id)).terminal_healthy is None
+    snapshot = {}
+    assert (
+        await srv.keepalive_lease(lease.lease_id, snapshot=snapshot)
+    ).terminal_healthy is None
+    assert snapshot["stream"]["start"] == start
+    store.get.assert_awaited_once_with(lease.sn)
     assert "receipt" not in sent[-1]
     result = await srv.keepalive_lease(lease.lease_id, wait_ack=True, timeout_sec=0.15)
     assert sent[-1]["receipt"] is True
     assert result.terminal_healthy is (reply == "valid")
     assert not pending._pending
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reply", ["stopped", "renewed", "other_stream", "timeout"])
+async def test_stop_requires_exact_receipt_before_confirmation(reply):
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from core.remote_input.media_session import MediaSession
+    from core.remote_input.pending import PendingCommandRegistry
+    from core.remote_input.schemas import CtlAck
+
+    lease = SimpleNamespace(
+        sn="DUAL", lease_id=uuid4(), stream_instance_id=uuid4(), media_channel="desktop"
+    )
+    command = SimpleNamespace(
+        lease_id=str(lease.lease_id),
+        stream_instance_id=str(lease.stream_instance_id),
+        command_id=str(uuid4()),
+    )
+    start = {
+        "lease_id": command.lease_id,
+        "stream_instance_id": command.stream_instance_id,
+    }
+    doc = {
+        "camera_stream": {"start": {"lease_id": str(uuid4())}},
+        "stream": {"start": start},
+    }
+    session = MediaSession.select(doc, lease)
+    assert session and not session.camera
+    service = SimpleNamespace(pending=PendingCommandRegistry())
+
+    async def send(sn, cmd, ttl_ms):
+        if reply == "timeout":
+            raise TimeoutError
+        ack = CtlAck.model_validate(
+            {
+                "v": 1,
+                "type": "ack",
+                "sn": sn,
+                "command_id": cmd.command_id,
+                "lease_id": cmd.lease_id,
+                "stream_instance_id": uuid4()
+                if reply == "other_stream"
+                else cmd.stream_instance_id,
+                "code": "media_channels_v1",
+                "result": "renewed" if reply == "renewed" else "stopped",
+            }
+        )
+        assert await service.pending.reply(ack)
+
+    await session.stop_sender(service, lease, send)(lease.sn, command, 5000)
+    assert session.confirmed_stop is (reply == "stopped")
+    lease.stream_instance_id = uuid4()
+    assert MediaSession.select(doc, lease) is None

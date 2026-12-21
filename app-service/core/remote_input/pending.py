@@ -68,7 +68,7 @@ class PendingCommandRegistryProtocol(Protocol):
 def desktop_receipt(ack: CtlAck | CtlNack) -> bool:
     return (
         isinstance(ack, CtlAck)
-        and ack.result == "renewed"
+        and ack.result in ("renewed", "stopped")
         and ack.code == "media_channels_v1"
     )
 

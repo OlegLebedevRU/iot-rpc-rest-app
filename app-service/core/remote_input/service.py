@@ -13,7 +13,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.config import settings
 from core.crud.device_repo import DeviceRepo
 from core.logging_config import setup_module_logger
-from core.remote_input import video_models as video_wire
 from core.remote_input.leases import (
     Lease,
     LeaseConflictError,
@@ -21,6 +20,7 @@ from core.remote_input.leases import (
     lease_registry,
     mask_user_id,
 )
+from core.remote_input.media_session import MediaSession
 from core.remote_input.pending import (
     PendingCommandRegistryProtocol,
     PendingResult,
@@ -119,12 +119,6 @@ def _delivery_status(result: str) -> Literal["injected", "nack", "unconfirmed"]:
     if result == "injected":
         return "injected"
     return "nack" if result == "nack" else "unconfirmed"
-
-
-class DesktopCheckpoint(video_wire.LeaseRenew):
-    """Only negotiated media_channels_v1 agents receive this extension."""
-
-    receipt: Literal[True] = True
 
 
 class RemoteInputService:
@@ -354,6 +348,7 @@ class RemoteInputService:
         is_superuser: bool = False,
         wait_ack: bool = False,
         timeout_sec: float | None = None,
+        snapshot: dict | None = None,
     ) -> LeaseResponse:
         lease = await self.leases.get(lease_id)
         from core.camera.media_clock import camera_media_clock
@@ -402,112 +397,50 @@ class RemoteInputService:
             # This is lease-only keepalive, never a claimed camera RENEW.
             return self._build_lease_response(touched, renew_status="server_accepted")
 
-        document = await video_control.store.get(touched.sn)
-        video_state = document.get("stream")
-        if (
-            video_state
-            and video_state["state"] in ("starting", "running")
-            and video_state["start"]["lease_id"] == str(touched.lease_id)
-        ):
-            start = video_state["start"]
-            current_ms = int(time.time() * 1000)
-            deadline = int(touched.expires_at.timestamp() * 1000)
-            checkpoint = wait_ack and touched.media_channel == "desktop"
-            factory = DesktopCheckpoint if checkpoint else video_wire.LeaseRenew
-            command = factory(
-                v=2,
-                type="lease_renew",
-                command_id=str(uuid4()),
-                sn=touched.sn,
-                lease_id=str(touched.lease_id),
-                stream_instance_id=start["stream_instance_id"],
-                agent_instance_id=start["agent_instance_id"],
-                descriptor_revision=start["descriptor"]["descriptor_revision"],
-                issued_at_ms=current_ms,
-                expires_at_ms=min(current_ms + 5000, deadline),
-                lease_expires_at_ms=deadline,
+        document = (
+            await video_control.store.get(touched.sn)
+            if touched.stream_instance_id
+            else {}
+        )
+        session = MediaSession.select(document, touched)
+        if session and (not session.camera or session.record.get("admission_revision")):
+            if (
+                snapshot is not None
+                and not wait_ack
+                and session.record["state"] == "running"
+            ):
+                snapshot.update(document)
+            return await session.renew(
+                self,
+                touched,
+                send_ctl_command,
+                video_control.store,
+                ttl_sec,
+                wait_ack,
+                timeout_sec or 2.0,
             )
-            receipt = (
-                await self.pending.register(
-                    command_id=UUID(command.command_id),
-                    lease_id=touched.lease_id,
-                    sn=touched.sn,
-                    cmd_type="desktop_checkpoint",
-                    timeout_sec=timeout_sec or 2.0,
-                )
-                if checkpoint
-                else None
+        if camera3 or (touched.media_channel != "exclusive" and not session):
+            raise HTTPException(
+                409, "camera_stream_not_live" if camera3 else "stream_not_live"
             )
-            try:
-                await send_ctl_command(
-                    touched.sn, command, ttl_ms=command.expires_at_ms - current_ms
-                )
-                await video_control.store.retain(touched.sn, start, ttl_sec)
-                if receipt is None:
-                    return self._build_lease_response(
-                        touched, renew_status="server_accepted"
-                    )
-                try:
-                    ack = await receipt
-                except TimeoutError:
-                    return self._build_lease_response(
-                        touched, "terminal_timeout", False
-                    )
-                if (
-                    ack.result != "renewed"
-                    or ack.applied_deadline_ms != deadline
-                    or ack.stream_instance_id != touched.stream_instance_id
-                    or str(ack.stream_instance_id) != command.stream_instance_id
-                ):
-                    return self._build_lease_response(touched, "terminal_nack", False)
-                return self._build_lease_response(
-                    touched, "terminal_applied", True, deadline
-                )
-            finally:
-                if receipt is not None:
-                    receipt.cancel()
-
-        camera_record = document.get("camera_stream")
-        if camera_record and (
-            camera_record["start"]["lease_id"] != str(touched.lease_id)
-            or camera_record["start"]["publisher"]["stream_instance_id"]
-            != str(touched.stream_instance_id)
-        ):
-            camera_record = None
-        if camera3 and (
-            not camera_record
-            or camera_record.get("state") not in ("starting", "running")
-        ):
-            raise HTTPException(409, "camera_stream_not_live")
-        if camera_record:
+        if session:
             from core.camera.control import epoch_of
             from core.camera.producer import renew_command
 
-            camera_epoch = epoch_of(camera_record)
-            if camera_record.get("admission_revision"):
-                from core.camera.runtime import camera_runtime
+            camera_epoch = epoch_of(session.record)
+            cmd = renew_command(camera_epoch, touched, int(time.time() * 1000))
+            from core.camera.control import camera_control
 
-                try:
-                    cmd = await camera_runtime.command(
-                        "renew_live", camera_epoch, touched
-                    )
-                except ValueError as exc:
-                    raise HTTPException(409, str(exc)) from exc
-            else:
-                cmd = renew_command(camera_epoch, touched, int(time.time() * 1000))
-                from core.camera.control import camera_control
-
-                # Refresh only the existing publisher metadata after a validated
-                # renewal. This changes no immutable START or authority deadline.
-                retained = await camera_control.update(
-                    camera_epoch,
-                    expected_states=("starting", "running"),
-                    authority_service=self,
-                    last_renew_command_id=str(cmd.command_id),
-                )
-                if retained is None:
-                    raise HTTPException(409, "camera_stream_not_live")
-
+            # Refresh only the existing publisher metadata after a validated
+            # renewal. This changes no immutable START or authority deadline.
+            retained = await camera_control.update(
+                camera_epoch,
+                expected_states=("starting", "running"),
+                authority_service=self,
+                last_renew_command_id=str(cmd.command_id),
+            )
+            if retained is None:
+                raise HTTPException(409, "camera_stream_not_live")
         else:
             cmd = CtlLeaseRenew(
                 command_id=uuid4(),
@@ -517,11 +450,9 @@ class RemoteInputService:
                 timestamp=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             )
 
-        from core.camera.runtime_wire import CameraRuntimeCommand
-
         future = (
             None
-            if not wait_ack or isinstance(cmd, CameraRuntimeCommand)
+            if not wait_ack
             else await self.pending.register(
                 command_id=cmd.command_id,
                 lease_id=touched.lease_id,
@@ -531,30 +462,26 @@ class RemoteInputService:
             )
         )
 
-        if not isinstance(cmd, CameraRuntimeCommand):
-            try:
-                if (
-                    self.publisher is not None
-                    and self.publisher is not default_control_publisher
-                ):
-                    await self.publisher.publish_control_command(touched.sn, cmd)
-                else:
-                    await send_ctl_command(
-                        touched.sn, cmd, ttl_ms=int(cmd.ttl_sec * 1000)
-                    )
-            except Exception as exc:  # noqa: BLE001
-                log.warning(
-                    "Failed to publish ctl lease_renew for sn=%s: %s", touched.sn, exc
-                )
-                touched.expires_at = old_expires_at
-                await self.pending.resolve(
-                    cmd.command_id,
-                    PendingResult(
-                        result="unconfirmed", code="publish_error", message=str(exc)
-                    ),
-                )
-                raise HTTPException(status_code=503, detail="broker publish failed")
-
+        try:
+            if (
+                self.publisher is not None
+                and self.publisher is not default_control_publisher
+            ):
+                await self.publisher.publish_control_command(touched.sn, cmd)
+            else:
+                await send_ctl_command(touched.sn, cmd, ttl_ms=int(cmd.ttl_sec * 1000))
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "Failed to publish ctl lease_renew for sn=%s: %s", touched.sn, exc
+            )
+            touched.expires_at = old_expires_at
+            await self.pending.resolve(
+                cmd.command_id,
+                PendingResult(
+                    result="unconfirmed", code="publish_error", message=str(exc)
+                ),
+            )
+            raise HTTPException(status_code=503, detail="broker publish failed")
         # Check race with concurrent release
         current = await self.leases.get(lease_id)
         if current is None or current.revoked_reason is not None:
@@ -567,16 +494,9 @@ class RemoteInputService:
         if wait_ack:
             ack_wait = timeout_sec or 2.0
             try:
-                from core.camera.runtime_wire import CameraRuntimeCommand
-
-                if isinstance(cmd, CameraRuntimeCommand):
-                    from core.camera.runtime import camera_runtime
-
-                    res = await camera_runtime.wait_ack(cmd, ack_wait)
-                else:
-                    if future is None:
-                        raise RuntimeError("Missing renewal receipt")
-                    res = await asyncio.wait_for(future, timeout=ack_wait)
+                if future is None:
+                    raise RuntimeError("Missing renewal receipt")
+                res = await asyncio.wait_for(future, timeout=ack_wait)
                 if res.result in (
                     "renewed",
                     "accepted",
@@ -615,25 +535,7 @@ class RemoteInputService:
             applied_deadline_ms=applied_deadline_ms,
         )
 
-    async def keepalive(
-        self,
-        lease_id: UUID,
-        org_id: int | None = None,
-        caller_user_id: str | None = None,
-        caller_session_id: str | None = None,
-        is_superuser: bool = False,
-        wait_ack: bool = False,
-        timeout_sec: float | None = None,
-    ) -> LeaseResponse:
-        return await self.keepalive_lease(
-            lease_id=lease_id,
-            org_id=org_id,
-            caller_user_id=caller_user_id,
-            caller_session_id=caller_session_id,
-            is_superuser=is_superuser,
-            wait_ack=wait_ack,
-            timeout_sec=timeout_sec,
-        )
+    keepalive = keepalive_lease
 
     async def release(
         self,

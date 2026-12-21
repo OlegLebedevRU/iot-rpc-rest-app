@@ -816,8 +816,8 @@ async def test_stop_old_epoch_and_watcher_leave_preserve_publisher(env):
     command = wire.Stop.model_validate(old)
     first = await video_control.stop(service, command, 1, "owner", "session", sender)
     second = await video_control.stop(service, command, 1, "owner", "session", sender)
-    assert first["state"] == second["state"] == "stopped"
-    assert first["reason"] == second["reason"] == "user_requested"
+    assert first.record["state"] == second.record["state"] == "stopped"
+    assert first.record["reason"] == second.record["reason"] == "user_requested"
     assert [c.args[1].type for c in sender.await_args_list] == [
         "stream_start",
         "stream_stop",

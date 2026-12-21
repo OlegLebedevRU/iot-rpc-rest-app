@@ -506,29 +506,39 @@ class CameraControl:
             )
             return False
 
-    async def stop(self, service, lease, payload: dict, send) -> dict:
-        record = await self.record(lease.sn)
+    async def stop(self, service, lease, payload: dict, send, *, session=None) -> dict:
+        record = session.record if session else await self.record(lease.sn)
         if not record:
             raise HTTPException(404, "camera_state_not_found")
         epoch = epoch_of(record)
         if {key: payload[key] for key in epoch.identity} != epoch.identity:
             raise HTTPException(409, "camera_epoch_mismatch")
-        if record["state"] not in LIVE:
+        if record["state"] not in ("starting", "running"):
             return record
-        await self.update(epoch, state="stopping", result="stopping")
-        if not await self._send_stop(
-            epoch, bool(record.get("admission_revision")), send
+        if not await self.update(
+            epoch,
+            expected_states=("starting", "running"),
+            state="stopping",
+            result="stopping",
         ):
-            await self.update(
-                epoch, state="stopped", result="stopped", reason="lease_invalid"
+            raise HTTPException(409, "camera_epoch_replaced")
+        sent = await self._send_stop(
+            epoch, bool(record.get("admission_revision")), send
+        )
+        if not sent or (session and session.confirmed_stop):
+            current = await self.update(
+                epoch,
+                expected_states=("stopping",),
+                state="stopped",
+                result="stopped",
+                reason="user_requested" if sent else "lease_invalid",
             )
-            if (
-                service is not None
-            ):  # Lease revocation also calls stop without a service.
-                await self.clear_lease(service, epoch)
-        # Wait for terminal evidence/watchdog; publication is not STOP completion.
+            if current:
+                if service is not None:
+                    await self.clear_lease(service, epoch)
+                return current
         current = await self.record(lease.sn)
-        if current is None:
+        if not current or epoch_of(current).identity != epoch.identity:
             raise HTTPException(409, "camera_epoch_replaced")
         return current
 
@@ -580,55 +590,34 @@ class CameraControl:
         return False
 
     async def reconcile(self, sn: str, service, send) -> bool:
-        orphan = False
+        async def valid(pipe, record):
+            identity = epoch_of(record).identity
+            lease = await self.publisher_lease(service, identity, pipe)
+            if (
+                not lease
+                or lease.scope != "stream"
+                or str(lease.stream_instance_id) != identity["stream_instance_id"]
+            ):
+                return False
+            if not record.get("admission_revision"):
+                return True
+            from core.camera.reconciliation import checks
 
-        async def guard(pipe, document):
-            nonlocal orphan
-            record = document.get("camera_stream")
-            orphan = False
-            if record and record["state"] in LIVE:
-                identity = epoch_of(record).identity
-                lease = await self.publisher_lease(service, identity, pipe)
-                orphan = (
-                    lease is None
-                    or lease.scope != "stream"
-                    or str(lease.stream_instance_id) != identity["stream_instance_id"]
-                )
-                if (
-                    lease is not None
-                    and not orphan
-                    and record.get("admission_revision")
-                ):
-                    from core.camera.reconciliation import checks
+            return await checks.valid(
+                lease.device_id, identity, record["state"] == "running"
+            )
 
-                    orphan = not await checks.valid(
-                        lease.device_id, identity, record["state"] == "running"
-                    )
-
-        def retire(document):
-            record = document.get("camera_stream")
-            if not orphan or not record or record["state"] not in LIVE:
-                return None
-            record.update(state="stopped", result="stopped", reason="lease_invalid")
-            return record
-
-        record = await video_control.store.change(sn, retire, guard=guard)
+        record = await video_control.retire_invalid(sn, "camera_stream", valid)
         if record is None:
             return False
         epoch = epoch_of(record)
         await self.clear_lease(service, epoch)
-        from datetime import UTC, datetime
-
-        from core.remote_input.schemas import CtlStreamEvent
-
-        await service.presence.notify_video_event(
-            CtlStreamEvent(
-                sn=sn,
-                stream_instance_id=UUID(epoch.identity["stream_instance_id"]),
-                state="stopped",
-                reason="lease_invalid",
-                timestamp=datetime.now(UTC).isoformat(),
-            )
+        await video_control.notify(
+            service,
+            sn,
+            epoch.identity["stream_instance_id"],
+            "stopped",
+            "lease_invalid",
         )
         await self._send_stop(
             epoch, bool(record.get("admission_revision")), send, cleanup=True

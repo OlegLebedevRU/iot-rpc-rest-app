@@ -44,6 +44,7 @@ from core.crud.device_repo import DeviceRepo
 from core.logging_config import setup_module_logger
 from core.models import db_helper
 from core.remote_input.leases import Lease, lease_registry
+from core.remote_input.media_session import MediaSession
 from core.remote_input.presence import presence_registry
 from core.remote_input.publisher import send_ctl_command
 from core.remote_input.runtime_quality import QualityRequest
@@ -342,6 +343,7 @@ async def keepalive_lease(
     session_id = extract_caller_session_id(request)
     caller_user_id = extract_caller_user_id(request)
 
+    snapshot: dict = {}
     result = await remote_input_service.keepalive(
         lease_id=lease_id,
         org_id=org_id,
@@ -349,6 +351,7 @@ async def keepalive_lease(
         caller_session_id=session_id,
         is_superuser=is_request_superuser(request),
         wait_ack=wait_ack,
+        snapshot=snapshot,
     )
     if not include_video or not result.stream_instance_id or result.scope == "view":
         return result
@@ -360,13 +363,13 @@ async def keepalive_lease(
     if combined:
         require_camera_runtime_headers(request)
     lease = await _state_owner(lease_id, org_id, request, exact=combined)
-    video = await _optional_video_state(lease, request)
+    if str(lease.stream_instance_id) != str(result.stream_instance_id):
+        raise HTTPException(409, "stream_mismatch")
+    video = await _optional_video_state(lease, request, snapshot or None)
     if video is None:
         return result
     authority = None
     if combined and isinstance(video, CameraStateView12):
-        if str(lease.stream_instance_id) != str(result.stream_instance_id):
-            raise HTTPException(409, "stream_mismatch")
         try:
             authority = await _camera_lease(lease, initialize=False)
         except ValueError:
@@ -739,35 +742,38 @@ async def _state_owner(
     )
 
 
-async def _optional_video_state(lease: Lease, request: Request):
+async def _optional_video_state(lease: Lease, request: Request, snapshot=None):
     try:
-        return await _read_video_state(lease, request)
+        if snapshot is None:
+            return await _read_video_state(lease, request)
+        return await _read_video_state(lease, request, snapshot)
     except HTTPException as exc:
         if exc.status_code != 404 or exc.detail != "video_state_not_found":
             raise
         return None
 
 
-async def _read_video_state(lease: Lease, request: Request):
-    lease_id = lease.lease_id
-    document = await video_control.store.get(lease.sn)
-    camera_record = document.get("camera_stream")
-    if camera_record and camera_record["start"]["lease_id"] == str(lease_id):
+async def _read_video_state(lease: Lease, request: Request, snapshot=None):
+    session = MediaSession.select(
+        snapshot if snapshot is not None else await video_control.store.get(lease.sn),
+        lease,
+    )
+    if not session or (not session.camera and lease.stream_contract_version != 2):
+        raise HTTPException(404, "video_state_not_found")
+    _require_session_headers(request, session)
+    return (CameraStateView if session.camera else VideoStateView).from_record(
+        session.record
+    )
+
+
+def _require_session_headers(request: Request, session: MediaSession):
+    descriptor = session.start["descriptor"]
+    if session.camera:
         require_record_camera_headers(
-            request,
-            camera_record["start"]["descriptor"],
-            selection=camera_record.get("selection"),
+            request, descriptor, selection=session.record.get("selection")
         )
-        return CameraStateView.from_record(camera_record)
-    record = document.get("stream")
-    if (
-        lease.stream_contract_version != 2
-        or not record
-        or record["start"]["lease_id"] != str(lease_id)
-    ):
-        raise HTTPException(status_code=404, detail="video_state_not_found")
-    require_media_version(request, record["start"]["descriptor"])
-    return VideoStateView.from_record(record)
+    else:
+        require_media_version(request, descriptor)
 
 
 @router.post(
@@ -780,58 +786,35 @@ async def post_video_stop(
     org_id: Internal_Org_dep,
     _: Internal_Auth_dep,
     request: Request,
+    response: Response,
 ) -> VideoSnapshot:
-    if isinstance(body, CameraStop):
-        if request.headers.get("X-L4-Camera-Contract") not in (
-            REVISION,
-            MEDIA11,
-            MEDIA12,
-            MEDIA13,
-            MEDIA14,
-        ):
-            raise HTTPException(422, "camera_contract_not_negotiated")
-        lease = await video_control.authorize(
-            remote_input_service,
-            lease_id,
-            org_id,
-            extract_caller_user_id(request),
-            extract_caller_session_id(request),
-            require_active=False,
-        )
-        existing = await camera_control.record(lease.sn)
-        if existing:
-            require_record_camera_headers(
-                request,
-                existing["start"]["descriptor"],
-                selection=existing.get("selection"),
-            )
-        record = await camera_control.stop(
-            remote_input_service, lease, body.root, send_ctl_command
-        )
-        return CameraStateView.from_record(record)
-    if body.lease_id != str(lease_id):
-        raise HTTPException(status_code=409, detail={"code": "lease_mismatch"})
-    lease = await video_control.authorize(
+    camera = isinstance(body, CameraStop)
+    if camera and request.headers.get("X-L4-Camera-Contract") not in (
+        REVISION,
+        MEDIA11,
+        MEDIA12,
+        MEDIA13,
+        MEDIA14,
+    ):
+        raise HTTPException(422, "camera_contract_not_negotiated")
+    if (
+        body.root["lease_id"] if isinstance(body, CameraStop) else body.lease_id
+    ) != str(lease_id):
+        raise HTTPException(409, detail={"code": "lease_mismatch"})
+    session = await video_control.stop(
         remote_input_service,
-        lease_id,
-        org_id,
-        extract_caller_user_id(request),
-        extract_caller_session_id(request),
-        is_request_superuser(request),
-    )
-    current = (await video_control.store.get(lease.sn)).get("stream")
-    if current:
-        require_media_version(request, current["start"]["descriptor"])
-    record = await video_control.stop(
-        remote_input_service,
-        body,
+        body.root if isinstance(body, CameraStop) else body,
         org_id,
         extract_caller_user_id(request),
         extract_caller_session_id(request),
         send_ctl_command,
         is_request_superuser(request),
+        validate=lambda target: _require_session_headers(request, target),
     )
-    return VideoStateView.from_record(record)
+    result = (CameraStateView if camera else VideoStateView).from_record(session.record)
+    if session.confirmed_stop and result.state == "stopped":
+        response.headers["X-L4-Stopped-Stream"] = session.stream_id
+    return result
 
 
 @router.post(
