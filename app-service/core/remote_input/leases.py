@@ -552,6 +552,8 @@ class LeaseRegistry:
         async with self._lock:
             lease = self._leases_by_id.get(lease_id)
             if lease is not None:
+                if lease.scope == "input" and lease.stream_instance_id:
+                    lease.scope = "stream"
                 lease.ws_connected = False
                 lease.ws_disconnected_at = now
             self._active_ws_leases.discard(lease_id)
@@ -653,6 +655,27 @@ LEASE_DUE = "l4d:cleanup:leases"
 
 
 class RedisLeaseRegistry:
+    def input_binding(self, lease: Lease) -> dict[str, str]:
+        owner = self._active_ws_leases.get(lease.lease_id)
+        if not owner:
+            return {}
+        return {
+            "ws_owner": owner,
+            "ws_connected": "1",
+            "scope": "input",
+            "media_channel": "exclusive",
+            "stream_mode": "desktop",
+            "org_id": str(lease.org_id),
+            "device_id": str(lease.device_id),
+            "sn": lease.sn,
+            "lease_id": str(lease.lease_id),
+            "revoked_reason": "",
+            "owner_user_id": lease.owner_user_id,
+            "owner_session_id": lease.owner_session_id or "",
+            "selected_desktop_id": lease.selected_desktop_id or "",
+            "stream_instance_id": str(lease.stream_instance_id or ""),
+        }
+
     async def save_stream(self, lease: Lease, expected_stream: UUID | None) -> bool:
         key = f"l4d:lease:{lease.lease_id}"
         async with self._client.pipeline(transaction=True) as pipe:
@@ -1255,6 +1278,13 @@ class RedisLeaseRegistry:
                     pipe.hset(
                         key,
                         mapping={
+                            **(
+                                {"scope": "stream"}
+                                if not connected
+                                and raw.get("scope") == "input"
+                                and raw.get("stream_instance_id")
+                                else {}
+                            ),
                             "ws_connected": "1" if connected else "0",
                             "ws_owner": owner if connected else "",
                             "ws_disconnected_at": disconnected_at,

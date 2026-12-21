@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import time
+from collections import deque
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -1219,7 +1221,6 @@ async def _serve_input(
 ) -> None:
     lease_id = lease.lease_id
     outgoing_queue: asyncio.Queue[dict | None] = asyncio.Queue(maxsize=100)
-    move_queue: asyncio.Queue[WsPointerMove] = asyncio.Queue(maxsize=1)
 
     async def sender_worker() -> None:
         while True:
@@ -1238,35 +1239,109 @@ async def _serve_input(
         with suppress(WebSocketDisconnect, RuntimeError, OSError):
             await websocket.close()
 
-    async def pointer_move_worker() -> None:
-        while True:
-            msg = await move_queue.get()
-            try:
+    # Only publication is serial. A delayed ACK must not block key-up or release.
+    pending: set[asyncio.Task] = set()
+    commands: deque[tuple[float, Any]] = deque()
+    ready = asyncio.Event()
+    limit = settings.remote_input.pending_max_per_lease
+    owner: dict[str, Any] = {
+        "lease_id": lease_id,
+        "org_id": lease.org_id,
+        "caller_user_id": lease.owner_user_id,
+        "caller_session_id": lease.owner_session_id,
+    }
+
+    async def dispatch(msg, published: asyncio.Event) -> None:
+        try:
+            args: dict[str, Any] = dict(
+                owner,
+                desktop_id=msg.desktop_id or lease.selected_desktop_id,
+                source_id=msg.source_id,
+                stream_instance_id=msg.stream_instance_id or lease.stream_instance_id,
+            )
+            if isinstance(msg, WsPointerMove):
                 await remote_input_service.pointer_move(
-                    lease_id=lease_id,
-                    org_id=lease.org_id,
+                    **args, x=msg.x, y=msg.y, socket_lease=lease
+                )
+                return
+            if isinstance(msg, (WsMouseDrag, WsMouseWheel)):
+                await remote_input_service.mouse_action(
+                    **args,
+                    action=msg.type,
                     x=msg.x,
                     y=msg.y,
-                    desktop_id=msg.desktop_id,
-                    source_id=msg.source_id,
-                    stream_instance_id=msg.stream_instance_id,
-                    caller_user_id=lease.owner_user_id,
-                    caller_session_id=lease.owner_session_id,
-                    is_superuser=True,
-                    skip_rate_limit=False,
+                    to_x=msg.to_x if isinstance(msg, WsMouseDrag) else None,
+                    to_y=msg.to_y if isinstance(msg, WsMouseDrag) else None,
+                    delta=msg.delta if isinstance(msg, WsMouseWheel) else None,
                 )
-            except HTTPException as exc:
-                code_str = _ws_code(exc)
-                await outgoing_queue.put(
-                    WsError(
-                        code=code_str,
-                        message=str(exc.detail),
-                    ).model_dump(mode="json")
+                return
+            args.update(client_ref=msg.client_ref, published=published)
+            if isinstance(msg, WsMouseClick):
+                result = await remote_input_service.mouse_click(
+                    **args, x=msg.x, y=msg.y, button=msg.button
                 )
-            except Exception as exc:  # noqa: BLE001
-                log.warning("Pointer move worker error: %s", type(exc).__name__)
-            finally:
-                move_queue.task_done()
+                response = WsClickResult
+            elif isinstance(msg, WsKeyEvent):
+                result = await remote_input_service.key_event(
+                    **args, kind=msg.kind, vk=msg.vk, text=msg.text
+                )
+                response = WsKeyResult
+            else:
+                result = await remote_input_service.shortcut_action(
+                    **args, action=msg.action
+                )
+                response = WsShortcutResult
+            await outgoing_queue.put(
+                response(
+                    command_id=result.command_id,
+                    client_ref=result.client_ref,
+                    result=result.result,
+                    code=result.code,
+                    message=result.message,
+                    latency_ms=result.latency_ms,
+                ).model_dump(mode="json")
+            )
+        except HTTPException as exc:
+            await outgoing_queue.put(
+                WsError(
+                    code=_ws_code(exc),
+                    message=str(exc.detail),
+                    client_ref=getattr(msg, "client_ref", None),
+                ).model_dump(mode="json")
+            )
+        except asyncio.QueueShutDown:
+            return
+        except (
+            Exception
+        ) as exc:  # noqa: BLE001 - stop this socket on any publish failure
+            log.warning("Input dispatch failed: %s", type(exc).__name__)
+            commands.clear()
+            await outgoing_queue.put(None)
+        finally:
+            published.set()
+
+    async def command_worker() -> None:
+        while True:
+            await ready.wait()
+            while commands:
+                received, msg = commands.popleft()
+                if (
+                    time.monotonic() - received
+                    > settings.remote_input.move_ttl_ms / 1000
+                ):
+                    if isinstance(msg, WsPointerMove):
+                        continue
+                    await outgoing_queue.put(None)
+                    return
+                published = asyncio.Event()
+                if isinstance(msg, (WsMouseClick, WsKeyEvent, WsShortcutAction)):
+                    task = asyncio.create_task(dispatch(msg, published))
+                    pending.add(task)
+                    task.add_done_callback(pending.discard)
+                    await published.wait()
+                else:
+                    await dispatch(msg, published)
+            ready.clear()
 
     async def presence_worker() -> None:
         while True:
@@ -1296,6 +1371,10 @@ async def _serve_input(
 
     async def revocation_worker() -> None:
         reason = await revocation_queue.get()
+        commands.clear()
+        tasks[1].cancel()
+        for task in tuple(pending):
+            task.cancel()
         try:
             await outgoing_queue.put(
                 WsLeaseRevoked(reason=reason).model_dump(mode="json")
@@ -1334,7 +1413,7 @@ async def _serve_input(
         asyncio.create_task(fn())
         for fn in (
             sender_worker,
-            pointer_move_worker,
+            command_worker,
             presence_worker,
             stream_worker,
             revocation_worker,
@@ -1363,313 +1442,14 @@ async def _serve_input(
                 )
                 continue
 
-            # Scope view check: view is read-only
-            if lease.scope == "view":
-                if isinstance(msg, WsKeepalive):
-                    resp = await remote_input_service.keepalive(
-                        lease_id=lease_id,
-                        org_id=lease.org_id,
-                        caller_user_id=lease.owner_user_id,
-                        caller_session_id=lease.owner_session_id,
-                        is_superuser=True,
-                    )
-                    await outgoing_queue.put(
-                        WsKeepaliveResult(
-                            lease_id=resp.lease_id,
-                            expires_at=resp.expires_at,
-                            renew_status=resp.renew_status,
-                            terminal_healthy=resp.terminal_healthy,
-                            applied_deadline_ms=resp.applied_deadline_ms,
-                        ).model_dump(mode="json")
-                    )
-                elif isinstance(msg, WsRelease):
+            if isinstance(msg, (WsKeepalive, WsRelease)):
+                if isinstance(msg, WsRelease):
+                    commands.clear()
                     await remote_input_service.release(
-                        lease_id=lease_id,
-                        org_id=lease.org_id,
-                        caller_user_id=lease.owner_user_id,
-                        caller_session_id=lease.owner_session_id,
-                        is_superuser=True,
-                        channel="ws",
+                        **owner, is_superuser=True, channel="ws"
                     )
                     break
-                else:
-                    await outgoing_queue.put(
-                        WsError(
-                            code="scope_not_allowed",
-                            message="Input commands not allowed in view scope",
-                        ).model_dump(mode="json")
-                    )
-                continue
-
-            if isinstance(msg, WsPointerMove):
-                if lease.scope != "input":
-                    await outgoing_queue.put(
-                        WsError(
-                            code="scope_not_allowed",
-                            message="Pointer move not allowed for non-input scope",
-                        ).model_dump(mode="json")
-                    )
-                    continue
-
-                if lease.stream_mode is None and lease.scope in ("stream", "input"):
-                    lease.stream_mode = "desktop"
-
-                if lease.stream_mode != "desktop":
-                    await outgoing_queue.put(
-                        WsError(
-                            code="mode_conflict",
-                            message="Pointer move only allowed in desktop mode",
-                        ).model_dump(mode="json")
-                    )
-                    continue
-
-                if move_queue.full():
-                    try:
-                        move_queue.get_nowait()
-                        move_queue.task_done()
-                    except asyncio.QueueEmpty:
-                        pass
-                await move_queue.put(msg)
-
-            elif isinstance(msg, WsMouseClick):
-                if lease.scope != "input":
-                    await outgoing_queue.put(
-                        WsError(
-                            code="scope_not_allowed",
-                            message="Mouse click not allowed for non-input scope",
-                            client_ref=msg.client_ref,
-                        ).model_dump(mode="json")
-                    )
-                    continue
-
-                if lease.stream_mode is None and lease.scope in ("stream", "input"):
-                    lease.stream_mode = "desktop"
-
-                if lease.stream_mode != "desktop":
-                    await outgoing_queue.put(
-                        WsError(
-                            code="mode_conflict",
-                            message="Mouse click only allowed in desktop mode",
-                            client_ref=msg.client_ref,
-                        ).model_dump(mode="json")
-                    )
-                    continue
-
-                try:
-                    click_res = await remote_input_service.mouse_click(
-                        lease_id=lease_id,
-                        org_id=lease.org_id,
-                        x=msg.x,
-                        y=msg.y,
-                        button=msg.button,
-                        client_ref=msg.client_ref,
-                        desktop_id=msg.desktop_id,
-                        source_id=msg.source_id,
-                        stream_instance_id=msg.stream_instance_id,
-                        caller_user_id=lease.owner_user_id,
-                        caller_session_id=lease.owner_session_id,
-                        is_superuser=True,
-                        skip_rate_limit=False,
-                    )
-                    ws_res = WsClickResult(
-                        command_id=click_res.command_id,
-                        client_ref=click_res.client_ref,
-                        result=click_res.result,
-                        code=click_res.code,
-                        message=click_res.message,
-                        latency_ms=click_res.latency_ms,
-                    )
-                    await outgoing_queue.put(ws_res.model_dump(mode="json"))
-                except HTTPException as exc:
-                    code_str = _ws_code(exc)
-                    await outgoing_queue.put(
-                        WsError(
-                            code=code_str,
-                            message=str(exc.detail),
-                            client_ref=msg.client_ref,
-                        ).model_dump(mode="json")
-                    )
-
-            elif isinstance(msg, (WsMouseDrag, WsMouseWheel)):
-                if lease.scope != "input":
-                    await outgoing_queue.put(
-                        WsError(
-                            code="scope_not_allowed", message="Input lease required"
-                        ).model_dump(mode="json")
-                    )
-                    continue
-                if lease.stream_mode is None:
-                    lease.stream_mode = "desktop"
-                if lease.stream_mode != "desktop":
-                    await outgoing_queue.put(
-                        WsError(
-                            code="mode_conflict", message="Desktop stream required"
-                        ).model_dump(mode="json")
-                    )
-                    continue
-                try:
-                    await remote_input_service.mouse_action(
-                        lease_id=lease_id,
-                        org_id=lease.org_id,
-                        action=msg.type,
-                        x=msg.x,
-                        y=msg.y,
-                        to_x=msg.to_x if isinstance(msg, WsMouseDrag) else None,
-                        to_y=msg.to_y if isinstance(msg, WsMouseDrag) else None,
-                        delta=msg.delta if isinstance(msg, WsMouseWheel) else None,
-                        desktop_id=msg.desktop_id,
-                        source_id=msg.source_id,
-                        stream_instance_id=msg.stream_instance_id,
-                        caller_user_id=lease.owner_user_id,
-                        caller_session_id=lease.owner_session_id,
-                        is_superuser=True,
-                    )
-                except HTTPException as exc:
-                    await outgoing_queue.put(
-                        WsError(
-                            code=(
-                                "rate_limited"
-                                if exc.status_code == 429
-                                else str(exc.detail)
-                            ),
-                            message=str(exc.detail),
-                        ).model_dump(mode="json")
-                    )
-
-            elif isinstance(msg, WsShortcutAction):
-                if lease.scope != "input":
-                    await outgoing_queue.put(
-                        WsError(
-                            code="scope_not_allowed",
-                            message="Shortcut action not allowed for non-input scope",
-                            client_ref=msg.client_ref,
-                        ).model_dump(mode="json")
-                    )
-                    continue
-
-                if lease.stream_mode is None and lease.scope in ("stream", "input"):
-                    lease.stream_mode = "desktop"
-
-                if lease.stream_mode != "desktop":
-                    await outgoing_queue.put(
-                        WsError(
-                            code="mode_conflict",
-                            message="Shortcut action only allowed in desktop mode",
-                            client_ref=msg.client_ref,
-                        ).model_dump(mode="json")
-                    )
-                    continue
-
-                try:
-                    sc_res = await remote_input_service.shortcut_action(
-                        lease_id=lease_id,
-                        org_id=lease.org_id,
-                        action=msg.action,
-                        client_ref=msg.client_ref,
-                        desktop_id=msg.desktop_id,
-                        source_id=msg.source_id,
-                        stream_instance_id=msg.stream_instance_id,
-                        caller_user_id=lease.owner_user_id,
-                        caller_session_id=lease.owner_session_id,
-                        is_superuser=True,
-                        skip_rate_limit=False,
-                    )
-                    ws_sc_res = WsShortcutResult(
-                        command_id=sc_res.command_id,
-                        client_ref=sc_res.client_ref,
-                        result=sc_res.result,
-                        code=sc_res.code,
-                        message=sc_res.message,
-                        latency_ms=sc_res.latency_ms,
-                    )
-                    await outgoing_queue.put(ws_sc_res.model_dump(mode="json"))
-                except HTTPException as exc:
-                    code_str = _ws_code(exc)
-                    await outgoing_queue.put(
-                        WsError(
-                            code=code_str,
-                            message=str(exc.detail),
-                            client_ref=msg.client_ref,
-                        ).model_dump(mode="json")
-                    )
-
-            elif isinstance(msg, WsKeyEvent):
-                if lease.scope != "input":
-                    await outgoing_queue.put(
-                        WsError(
-                            code="scope_not_allowed",
-                            message="Key event not allowed for non-input scope",
-                            client_ref=msg.client_ref,
-                        ).model_dump(mode="json")
-                    )
-                    continue
-
-                if lease.stream_mode is None and lease.scope in ("stream", "input"):
-                    lease.stream_mode = "desktop"
-
-                if lease.stream_mode != "desktop":
-                    await outgoing_queue.put(
-                        WsError(
-                            code="mode_conflict",
-                            message="Key event only allowed in desktop mode",
-                            client_ref=msg.client_ref,
-                        ).model_dump(mode="json")
-                    )
-                    continue
-
-                if msg.vk not in ALLOWED_VK_CODES:
-                    await outgoing_queue.put(
-                        WsError(
-                            code="vk_not_allowed",
-                            message=f"Virtual key code {msg.vk} is not in whitelist",
-                            client_ref=msg.client_ref,
-                        ).model_dump(mode="json")
-                    )
-                    continue
-
-                try:
-                    key_res = await remote_input_service.key_event(
-                        lease_id=lease_id,
-                        org_id=lease.org_id,
-                        kind=msg.kind,
-                        vk=msg.vk,
-                        text=msg.text,
-                        client_ref=msg.client_ref,
-                        desktop_id=msg.desktop_id,
-                        source_id=msg.source_id,
-                        stream_instance_id=msg.stream_instance_id,
-                        caller_user_id=lease.owner_user_id,
-                        caller_session_id=lease.owner_session_id,
-                        is_superuser=True,
-                        skip_rate_limit=False,
-                    )
-                    ws_k_res = WsKeyResult(
-                        command_id=key_res.command_id,
-                        client_ref=key_res.client_ref,
-                        result=key_res.result,
-                        code=key_res.code,
-                        message=key_res.message,
-                        latency_ms=key_res.latency_ms,
-                    )
-                    await outgoing_queue.put(ws_k_res.model_dump(mode="json"))
-                except HTTPException as exc:
-                    code_str = _ws_code(exc)
-                    await outgoing_queue.put(
-                        WsError(
-                            code=code_str,
-                            message=str(exc.detail),
-                            client_ref=msg.client_ref,
-                        ).model_dump(mode="json")
-                    )
-
-            elif isinstance(msg, WsKeepalive):
-                resp = await remote_input_service.keepalive(
-                    lease_id=lease_id,
-                    org_id=lease.org_id,
-                    caller_user_id=lease.owner_user_id,
-                    caller_session_id=lease.owner_session_id,
-                    is_superuser=True,
-                )
+                resp = await remote_input_service.keepalive(**owner, is_superuser=True)
                 await outgoing_queue.put(
                     WsKeepaliveResult(
                         lease_id=resp.lease_id,
@@ -1679,17 +1459,45 @@ async def _serve_input(
                         applied_deadline_ms=resp.applied_deadline_ms,
                     ).model_dump(mode="json")
                 )
+                continue
 
-            elif isinstance(msg, WsRelease):
-                await remote_input_service.release(
-                    lease_id=lease_id,
-                    org_id=lease.org_id,
-                    caller_user_id=lease.owner_user_id,
-                    caller_session_id=lease.owner_session_id,
-                    is_superuser=True,
-                    channel="ws",
+            reason = None
+            if lease.scope != "input":
+                reason = "scope_not_allowed"
+            elif lease.stream_mode not in (None, "desktop"):
+                reason = "mode_conflict"
+            elif isinstance(msg, WsKeyEvent) and msg.vk not in ALLOWED_VK_CODES:
+                reason = "vk_not_allowed"
+            elif any(
+                x is not None and x != lease.selected_desktop_id
+                for x in (msg.desktop_id, msg.source_id)
+            ):
+                reason = "desktop_mismatch"
+            elif (
+                msg.stream_instance_id is not None
+                and msg.stream_instance_id != lease.stream_instance_id
+            ):
+                reason = "stream_mismatch"
+            if reason:
+                await outgoing_queue.put(
+                    WsError(
+                        code=reason,
+                        message=reason,
+                        client_ref=getattr(msg, "client_ref", None),
+                    ).model_dump(mode="json")
                 )
+                continue
+            if (
+                isinstance(msg, WsPointerMove)
+                and commands
+                and isinstance(commands[-1][1], WsPointerMove)
+            ):
+                commands.pop()
+            if len(commands) + len(pending) >= limit:
+                await websocket.close(code=1013)
                 break
+            commands.append((time.monotonic(), msg))
+            ready.set()
 
     except WebSocketDisconnect, asyncio.QueueShutDown:
         log.info("Remote input WS disconnected: lease_id=%s", lease_id)
@@ -1698,6 +1506,7 @@ async def _serve_input(
             "Remote input WS error for lease_id=%s: %s", lease_id, type(exc).__name__
         )
     finally:
+        tasks.extend(pending)
         for task in tasks[1:]:
             task.cancel()
         try:

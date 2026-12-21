@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -17,6 +18,7 @@ from core.remote_input.leases import (
     Lease,
     LeaseConflictError,
     LeaseRegistryProtocol,
+    RedisLeaseRegistry,
     lease_registry,
     mask_user_id,
 )
@@ -34,7 +36,7 @@ from core.remote_input.publisher import (
     default_control_publisher,
     send_ctl_command,
 )
-from core.remote_input.rate_limit import RateLimiter, rate_limiter
+from core.remote_input.rate_limit import InactiveBinding, RateLimiter, rate_limiter
 from core.remote_input.schemas import (
     ALLOWED_VK_CODES,
     ClickResult,
@@ -1098,8 +1100,36 @@ class RemoteInputService:
         caller_session_id: str | None = None,
         is_superuser: bool = False,
         skip_rate_limit: bool = False,
+        socket_lease: Lease | None = None,
     ) -> dict[str, bool]:
-        lease = await self.leases.get(lease_id)
+        if (
+            socket_lease
+            and isinstance(self.leases, RedisLeaseRegistry)
+            and socket_lease.stream_instance_id
+            and socket_lease.selected_desktop_id
+        ):
+            lease = socket_lease
+            binding = self.leases.input_binding(lease)
+            if not binding or lease_id != lease.lease_id:
+                raise HTTPException(409, "lease inactive")
+            try:
+                allowed, expiry = await self.limiter.consume(
+                    lease_id,
+                    "pointer_move",
+                    settings.remote_input.move_rate_per_sec,
+                    slot=lease.slot,
+                    binding=binding,
+                )
+            except InactiveBinding as exc:
+                raise HTTPException(409, "lease inactive") from exc
+            if not allowed:
+                raise HTTPException(429, "rate limited")
+            if expiry is None:
+                raise HTTPException(409, "lease inactive")
+            lease = replace(lease, expires_at=expiry)
+            skip_rate_limit = True
+        else:
+            lease = await self.leases.get(lease_id)
         if lease is None:
             raise HTTPException(status_code=409, detail="lease inactive")
 
@@ -1218,6 +1248,7 @@ class RemoteInputService:
         caller_session_id: str | None = None,
         is_superuser: bool = False,
         skip_rate_limit: bool = False,
+        published: asyncio.Event | None = None,
     ) -> ClickResult:
         lease = await self.leases.get(lease_id)
         if lease is None:
@@ -1248,8 +1279,6 @@ class RemoteInputService:
 
         command_id = uuid4()
         now_ms = int(time.time() * 1000)
-        t_start = time.monotonic()
-
         cmd = MouseClickCommand(
             command_id=command_id,
             lease_id=lease.lease_id,
@@ -1264,68 +1293,8 @@ class RemoteInputService:
             expires_at_ms=now_ms + settings.remote_input.click_ttl_ms,
         )
 
-        future = await self.pending.register(
-            command_id=command_id,
-            lease_id=lease.lease_id,
-            sn=lease.sn,
-            cmd_type="mouse_click",
-            timeout_sec=settings.remote_input.click_ack_timeout_ms / 1000.0,
-        )
-
-        await send_ctl_command(lease.sn, cmd, settings.remote_input.click_ttl_ms)
-
-        timeout_sec = settings.remote_input.click_ack_timeout_ms / 1000.0
-        try:
-            pending_res = await asyncio.wait_for(future, timeout=timeout_sec)
-        except TimeoutError:
-            pending_res = None
-
-        latency_ms = int((time.monotonic() - t_start) * 1000)
-
-        if pending_res is None:
-            log_audit(
-                "command_dispatch",
-                lease_id=lease.lease_id,
-                org_id=lease.org_id,
-                device_id=lease.device_id,
-                sn=lease.sn,
-                cmd_type="mouse_click",
-                result="unconfirmed",
-                code="ack_timeout",
-                latency_ms=latency_ms,
-                owner_user_id=lease.owner_user_id,
-            )
-            return ClickResult(
-                command_id=command_id,
-                client_ref=client_ref,
-                result="unconfirmed",
-                code="ack_timeout",
-                message="Click dispatch timeout (no ACK/NACK received)",
-                latency_ms=latency_ms,
-            )
-
-        log_audit(
-            "command_dispatch",
-            lease_id=lease.lease_id,
-            org_id=lease.org_id,
-            device_id=lease.device_id,
-            sn=lease.sn,
-            cmd_type="mouse_click",
-            result=pending_res.result,
-            code=pending_res.code,
-            latency_ms=latency_ms,
-            owner_user_id=lease.owner_user_id,
-        )
-
-        res_type = _delivery_status(pending_res.result)
-
-        return ClickResult(
-            command_id=command_id,
-            client_ref=client_ref,
-            result=res_type,
-            code=pending_res.code,
-            message=pending_res.message,
-            latency_ms=latency_ms,
+        return await self._confirmed_input(
+            lease, cmd, client_ref, ClickResult, published
         )
 
     async def shortcut_action(
@@ -1341,6 +1310,7 @@ class RemoteInputService:
         caller_session_id: str | None = None,
         is_superuser: bool = False,
         skip_rate_limit: bool = False,
+        published: asyncio.Event | None = None,
     ) -> ShortcutResult:
         lease = await self.leases.get(lease_id)
         if lease is None:
@@ -1371,8 +1341,6 @@ class RemoteInputService:
 
         command_id = uuid4()
         now_ms = int(time.time() * 1000)
-        t_start = time.monotonic()
-
         cmd = ShortcutActionCommand(
             command_id=command_id,
             lease_id=lease.lease_id,
@@ -1385,68 +1353,8 @@ class RemoteInputService:
             expires_at_ms=now_ms + settings.remote_input.click_ttl_ms,
         )
 
-        future = await self.pending.register(
-            command_id=command_id,
-            lease_id=lease.lease_id,
-            sn=lease.sn,
-            cmd_type="shortcut_action",
-            timeout_sec=settings.remote_input.click_ack_timeout_ms / 1000.0,
-        )
-
-        await send_ctl_command(lease.sn, cmd, settings.remote_input.click_ttl_ms)
-
-        timeout_sec = settings.remote_input.click_ack_timeout_ms / 1000.0
-        try:
-            pending_res = await asyncio.wait_for(future, timeout=timeout_sec)
-        except TimeoutError:
-            pending_res = None
-
-        latency_ms = int((time.monotonic() - t_start) * 1000)
-
-        if pending_res is None:
-            log_audit(
-                "command_dispatch",
-                lease_id=lease.lease_id,
-                org_id=lease.org_id,
-                device_id=lease.device_id,
-                sn=lease.sn,
-                cmd_type="shortcut_action",
-                result="unconfirmed",
-                code="ack_timeout",
-                latency_ms=latency_ms,
-                owner_user_id=lease.owner_user_id,
-            )
-            return ShortcutResult(
-                command_id=command_id,
-                client_ref=client_ref,
-                result="unconfirmed",
-                code="ack_timeout",
-                message="Shortcut action dispatch timeout (no ACK/NACK received)",
-                latency_ms=latency_ms,
-            )
-
-        log_audit(
-            "command_dispatch",
-            lease_id=lease.lease_id,
-            org_id=lease.org_id,
-            device_id=lease.device_id,
-            sn=lease.sn,
-            cmd_type="shortcut_action",
-            result=pending_res.result,
-            code=pending_res.code,
-            latency_ms=latency_ms,
-            owner_user_id=lease.owner_user_id,
-        )
-
-        res_type = _delivery_status(pending_res.result)
-
-        return ShortcutResult(
-            command_id=command_id,
-            client_ref=client_ref,
-            result=res_type,
-            code=pending_res.code,
-            message=pending_res.message,
-            latency_ms=latency_ms,
+        return await self._confirmed_input(
+            lease, cmd, client_ref, ShortcutResult, published
         )
 
     async def key_event(
@@ -1464,6 +1372,7 @@ class RemoteInputService:
         caller_session_id: str | None = None,
         is_superuser: bool = False,
         skip_rate_limit: bool = False,
+        published: asyncio.Event | None = None,
     ) -> KeyResult:
         if vk not in ALLOWED_VK_CODES:
             raise HTTPException(status_code=400, detail="vk_not_allowed")
@@ -1500,8 +1409,6 @@ class RemoteInputService:
 
         command_id = uuid4()
         now_ms = int(time.time() * 1000)
-        t_start = time.monotonic()
-
         cmd = KeyEventCommand(
             command_id=command_id,
             lease_id=lease.lease_id,
@@ -1515,68 +1422,65 @@ class RemoteInputService:
             expires_at_ms=now_ms + settings.remote_input.click_ttl_ms,
         )
 
+        return await self._confirmed_input(lease, cmd, client_ref, KeyResult, published)
+
+    async def _confirmed_input[T: (
+        ClickResult,
+        ShortcutResult,
+        KeyResult,
+    )](
+        self,
+        lease: Lease,
+        cmd: MouseClickCommand | ShortcutActionCommand | KeyEventCommand,
+        client_ref: str | None,
+        result_type: type[T],
+        published: asyncio.Event | None,
+    ) -> T:
+        timeout = settings.remote_input.click_ack_timeout_ms / 1000
+        start = time.monotonic()
         future = await self.pending.register(
-            command_id=command_id,
+            command_id=cmd.command_id,
             lease_id=lease.lease_id,
             sn=lease.sn,
-            cmd_type="key_event",
-            timeout_sec=settings.remote_input.click_ack_timeout_ms / 1000.0,
+            cmd_type=cmd.type,
+            timeout_sec=timeout,
         )
-
-        await send_ctl_command(lease.sn, cmd, settings.remote_input.click_ttl_ms)
-
-        timeout_sec = settings.remote_input.click_ack_timeout_ms / 1000.0
         try:
-            pending_res = await asyncio.wait_for(future, timeout=timeout_sec)
-        except TimeoutError:
-            pending_res = None
-
-        latency_ms = int((time.monotonic() - t_start) * 1000)
-
-        if pending_res is None:
-            log_audit(
-                "command_dispatch",
-                lease_id=lease.lease_id,
-                org_id=lease.org_id,
-                device_id=lease.device_id,
-                sn=lease.sn,
-                cmd_type="key_event",
-                result="unconfirmed",
-                code="ack_timeout",
-                latency_ms=latency_ms,
-                owner_user_id=lease.owner_user_id,
-            )
-            return KeyResult(
-                command_id=command_id,
-                client_ref=client_ref,
-                result="unconfirmed",
-                code="ack_timeout",
-                message="Key event dispatch timeout (no ACK/NACK received)",
-                latency_ms=latency_ms,
-            )
-
+            await send_ctl_command(lease.sn, cmd, settings.remote_input.click_ttl_ms)
+            if published is not None:
+                published.set()
+            try:
+                reply = await asyncio.wait_for(future, timeout=timeout)
+            except TimeoutError:
+                reply = None
+        finally:
+            future.cancel()
+        latency = int((time.monotonic() - start) * 1000)
+        code = reply.code if reply else "ack_timeout"
+        result = reply.result if reply else "unconfirmed"
         log_audit(
             "command_dispatch",
             lease_id=lease.lease_id,
             org_id=lease.org_id,
             device_id=lease.device_id,
             sn=lease.sn,
-            cmd_type="key_event",
-            result=pending_res.result,
-            code=pending_res.code,
-            latency_ms=latency_ms,
+            cmd_type=cmd.type,
+            result=result,
+            code=code,
+            latency_ms=latency,
             owner_user_id=lease.owner_user_id,
         )
-
-        res_type = _delivery_status(pending_res.result)
-
-        return KeyResult(
-            command_id=command_id,
+        return result_type(
+            command_id=cmd.command_id,
             client_ref=client_ref,
-            result=res_type,
-            code=pending_res.code,
-            message=pending_res.message,
-            latency_ms=latency_ms,
+            result=_delivery_status(result),
+            code=code,
+            message=(
+                reply.message
+                if reply
+                else "Input dispatch timeout (no ACK/NACK received)"
+            ),
+            latency_ms=latency,
         )
 
 
