@@ -22,7 +22,7 @@ from core.camera.native_contract import (
     validate11,
 )
 from core.camera.runtime_state import initial_state
-from core.camera.runtime_wire import MAX_COUNTER, digest, validate, validator
+from core.camera.runtime_wire import MAX_COUNTER, digest, validator, wire
 
 OPTIONAL = {"epoch", "last_tick", "completed", "completed_hello"}
 
@@ -44,17 +44,8 @@ def number(value, maximum=MAX_COUNTER) -> bool:
     return type(value) is int and 0 <= value <= maximum
 
 
-@lru_cache(maxsize=256)
-def checked_wire(raw: bytes) -> None:
-    validate(json.loads(raw))
-
-
-def wire(value) -> None:
-    checked_wire(orjson.dumps(value, option=orjson.OPT_SORT_KEYS))
-
-
 @lru_cache(maxsize=64)
-def checked_configuration(raw: str) -> None:
+def checked_configuration(raw: bytes) -> None:
     value = json.loads(raw)
     if set(value) not in (
         {"descriptor", "binding"},
@@ -173,7 +164,7 @@ def load_state(value: dict, *, detached: bool = False, projected: bool = False) 
             datetime.fromisoformat(job["until"])
         if value["configured"] is not None:
             checked_configuration(
-                json.dumps(value["configured"], sort_keys=True, separators=(",", ":"))
+                orjson.dumps(value["configured"], option=orjson.OPT_SORT_KEYS)
             )
         if value["enrolled"] and (
             value["configured"] is None

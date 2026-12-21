@@ -10,6 +10,7 @@ import signal
 import threading
 import time
 
+from core.camera import changes
 from core.camera.runtime import CameraRuntime, camera_runtime_loop
 from core.camera.runtime_store import AuthorityStore
 from core.config import settings
@@ -61,9 +62,7 @@ async def run_worker() -> None:
         # connected, aio-pika's existing robust connection handles reconnects.
         await asyncio.wait_for(fs_router.broker.start(), timeout=15)
         log.info("Dedicated camera issuer started")
-        from core import worker_wake
-
-        async with worker_wake.listen(worker_wake.CAMERA) as wait:
+        async with changes.jobs() as wait:
             await camera_runtime_loop(runtime, wait)
     finally:
         # Cancellation leaves the durable owner deadline intact. A successor

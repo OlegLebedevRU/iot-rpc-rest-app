@@ -134,7 +134,6 @@ def missing_consumers(channels: list[dict], consumers: list[dict]) -> set[str]:
     required = {q.name for q, _, _ in BINDINGS} | {
         worker_wake.RPC,
         worker_wake.INVENTORY,
-        worker_wake.CAMERA,
     }
     users = {c["user"] for c in channels if c["vhost"] == "/"}
     missing = (required - active) | ({"portal_watch_v1", "portal_files_v1"} - users)

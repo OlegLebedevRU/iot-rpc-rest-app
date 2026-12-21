@@ -14,7 +14,6 @@ from core.fs_broker import fs_router
 from core.models import db_helper
 
 log = logging.getLogger(__name__)
-CAMERA = "app1.internal.camera.wake"
 INVENTORY = "app1.internal.inventory.wake"
 
 
@@ -54,11 +53,8 @@ async def notify(queue: str, key: str = "", *, due: datetime | None = None) -> N
 @asynccontextmanager
 async def listen(name: str):
     event = asyncio.Event()
-    keys: set[str] = set()
 
-    async def receive(message):
-        if len(message.body) <= 128 and len(keys) < 256:
-            keys.add(message.body.decode("utf-8", errors="replace"))
+    async def receive(_message):
         event.set()
 
     async def consume():
@@ -81,9 +77,6 @@ async def listen(name: str):
             with suppress(TimeoutError):
                 await asyncio.wait_for(event.wait(), delay)
         event.clear()
-        batch = keys.copy()
-        keys.clear()
-        return batch
 
     task = asyncio.create_task(consume())
     try:

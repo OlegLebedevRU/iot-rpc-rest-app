@@ -22,6 +22,7 @@ from core.camera.runtime_wire import (
     MAX_COUNTER,
     digest,
     validate,
+    wire,
 )
 
 
@@ -132,7 +133,10 @@ class CameraMachine:
                     self.s["ready"] = None
 
     def emit(self, message: dict, deadline: int, held: bool = False) -> dict:
-        validate(message)
+        if message.get("type") == "lease_renew":
+            wire(message)
+        else:
+            validate(message)
         outbox = self.s["outbox"]
         if not any(entry["message"] == message for entry in outbox):
             if len(outbox) >= 64:

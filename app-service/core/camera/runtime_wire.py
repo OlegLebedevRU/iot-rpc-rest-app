@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+import orjson
 from jsonschema import FormatChecker
 from pydantic import RootModel
 from referencing import Registry, Resource
@@ -19,8 +20,8 @@ from core.camera.native_contract import (
     ENROLLMENT03,
     ENROLLMENT04,
     ENROLLMENT05,
-    schema11,
     schema3,
+    schema11,
 )
 from core.remote_input.video_wire import load_object
 
@@ -31,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[3] / "contracts"
 
 
 @lru_cache
-def validator(enrollment: bool | str) -> StrictValidator:
+def validator(enrollment: bool | str):
     if (
         enrollment == ENROLLMENT04
         and hashlib.sha256(
@@ -91,6 +92,39 @@ def validator(enrollment: bool | str) -> StrictValidator:
     )
 
 
+@lru_cache(maxsize=1)
+def _admission_types():
+    """Dispatch only when the root oneOf is provably disjoint by required type."""
+    root = validator(False)
+    schema = root.schema
+    if schema.keys() - {"$schema", "title", "$defs", "oneOf"}:
+        return {}
+    branches = {}
+    for ref in schema.get("oneOf", []):
+        if ref.keys() != {"$ref"} or not ref["$ref"].startswith("#/$defs/"):
+            return {}
+        branch = schema["$defs"][ref["$ref"].removeprefix("#/$defs/")]
+        kind = branch.get("properties", {}).get("type", {}).get("const")
+        if (
+            not isinstance(kind, str)
+            or kind in branches
+            or "type" not in branch.get("required", [])
+        ):
+            return {}
+        branches[kind] = root.evolve(schema={"$defs": schema["$defs"], **ref})
+    return branches
+
+
+@lru_cache(maxsize=256)
+def checked_wire(raw: bytes) -> None:
+    validate(json.loads(raw))
+
+
+def wire(value) -> None:
+    # Validate exactly the same bytes on issue and on JSONB readback.
+    checked_wire(orjson.dumps(value, option=orjson.OPT_SORT_KEYS))
+
+
 def validate(message: dict) -> dict:
     bounded_json(message, 4096, 8)
     if message.get("quality_revision") is not None:
@@ -104,7 +138,11 @@ def validate(message: dict) -> dict:
         if revision in (ENROLLMENT02, ENROLLMENT03, ENROLLMENT04, ENROLLMENT05)
         else revision == ENROLLMENT
     )
-    if not validator(selector).is_valid(message):
+    check = validator(selector)
+    kind = message.get("type")
+    if selector is False and isinstance(kind, str):
+        check = _admission_types().get(kind, check)
+    if not check.is_valid(message):
         raise ValueError("invalid_camera_runtime_message")
     if revision in (
         ENROLLMENT,

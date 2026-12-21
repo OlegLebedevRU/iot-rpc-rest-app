@@ -165,3 +165,72 @@ async def test_poll_reads_only_committed_valid_results():
         async with engine.begin() as conn:
             await conn.execute(DropSchema(schema, cascade=True, if_exists=True))
         await engine.dispose()
+
+
+def test_admission_dispatch_preserves_full_schema():
+    from core.camera.runtime_wire import _admission_types, validate, validator, wire
+
+    messages = json.loads(
+        (ROOT / "contracts/camera-ctl-monotonic-v1/vectors.json").read_text(
+            encoding="utf-8"
+        )
+    )["messages"]
+    root = validator(False)
+    kinds = _admission_types()
+    assert len(kinds) == len(root.schema["oneOf"]) == 5
+    for message in messages.values():
+        assert root.is_valid(message)
+        wire(message)
+        variants = [
+            message,
+            {**message, "extra": True},
+            {**message, "type": []},
+            {**message, "v": True},
+        ]
+        variants.extend({**message, "type": kind} for kind in kinds)
+        variants.extend(
+            {k: v for k, v in message.items() if k != field} for field in message
+        )
+        for candidate in variants:
+            if root.is_valid(candidate):
+                assert validate(candidate) == candidate
+            else:
+                with pytest.raises(ValueError):
+                    validate(candidate)
+                with pytest.raises(ValueError):
+                    wire(candidate)
+
+
+async def test_job_hints_coalesce_without_waking_receipt_waiters(monkeypatch):
+    from core.camera.changes import JOBS, jobs
+    from redis.asyncio import Redis
+
+    socket = os.getenv("APP1_TEST_REDIS_SOCKET")
+    client = (
+        Redis(unix_socket_path=socket, decode_responses=True)
+        if socket
+        else FakeRedis(decode_responses=True)
+    )
+    monkeypatch.setattr(redis_helper, "get_client", lambda: client)
+    receipt = subscribe("camera")
+    try:
+        async with jobs() as batch, asyncio.timeout(3):
+            while not (await client.pubsub_numsub(JOBS))[0][1]:
+                await asyncio.sleep(0.01)
+            await notify("camera")
+            await notify("camera", JOBS)
+            await notify("camera", JOBS)
+            await notify("x" * 129, JOBS)
+            await notify("other", JOBS)
+            seen = await batch(1)
+            assert "camera" in seen
+            if "other" not in seen:
+                seen.update(await batch(1))
+            assert seen == {"camera", "other"}
+            assert not receipt.is_set()
+            assert not await batch(0.04)
+        async with asyncio.timeout(1):
+            while (await client.pubsub_numsub(JOBS))[0][1]:
+                await asyncio.sleep(0.01)
+    finally:
+        await client.aclose()

@@ -11,7 +11,6 @@ import time
 from datetime import timedelta
 from uuid import UUID, uuid4
 
-from core import worker_wake
 from core.camera import changes
 from core.camera.contract import bounded_json
 from core.camera.runtime_inbox import enqueue, remember
@@ -185,7 +184,7 @@ class CameraRuntime:
             await changes.notify(sn)
             return True
         if not self.owns_issuer:
-            await worker_wake.notify(worker_wake.CAMERA, sn)
+            await changes.notify(sn, changes.JOBS)
         began = self.monotonic()
         deadline = began + int(timeout * 1000)
         while self.monotonic() < deadline:
