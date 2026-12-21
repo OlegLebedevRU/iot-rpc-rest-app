@@ -93,6 +93,19 @@ class VideoStore:
     def key(self, sn: str) -> str:
         return f"l4d:video:v2:{sn}"
 
+    async def retain(self, sn: str, start: dict[str, Any], ttl_sec: int) -> None:
+        # START is immutable. Renew only existing TTLs. GT cannot resurrect an
+        # expired claim or shorten the lifetime of a concurrent replacement.
+        key = self.key(sn)
+        async with self.client.pipeline(transaction=False) as pipe:
+            for name in (
+                key,
+                f"{key}:stream:{start['stream_instance_id']}",
+                f"{key}:operation:{start['operation_id']}",
+            ):
+                pipe.expire(name, ttl_sec + 300, gt=True)
+            await pipe.execute()
+
     async def current_epoch(self) -> str:
         key = "l4d:video:server-epoch"
         current = await self.client.get(key)
@@ -337,12 +350,15 @@ class VideoControl:
 
         if isinstance(service.leases, RedisLeaseRegistry):
             key = f"l4d:lease:{start['lease_id']}"
-            active = f"l4d:lease:active:{start['sn']}"
-            await pipe.watch(key, active)
+            await pipe.watch(key)
             data = await pipe.hgetall(key)
-            if not data or await pipe.get(active) != start["lease_id"]:
+            if not data:
                 return None
             lease = _dict_to_lease(cast(dict[str, str], data))
+            active = f"l4d:lease:active:{lease.slot}"
+            await pipe.watch(active)
+            if await pipe.get(active) != start["lease_id"]:
+                return None
         else:
             lease = await service.leases.get(UUID(start["lease_id"]))
         if not lease or not lease.is_active() or lease.sn != start["sn"]:
@@ -817,6 +833,15 @@ class VideoControl:
         view = await service.presence.get(lease.sn)
         inv = await service.presence.get_inventory(lease.sn)
         descriptor = start["descriptor"]
+        multiplex = (
+            descriptor.get("contract_version") == 3
+            and descriptor["source_type"] == "desktop"
+            and descriptor["source_id"].startswith("disp:l4rt2-")
+        )
+        if lease.media_channel == "camera" or multiplex != (
+            lease.media_channel == "desktop"
+        ):
+            reject("lease_mismatch")
         test_camera = (
             lease.sn in settings.remote_input.video_test_camera_sns
             and descriptor["source_type"] == "usb-camera"
@@ -840,7 +865,7 @@ class VideoControl:
             if doc.get("legacy_pending", {}).get("expires_at_ms", 0) > now_ms():
                 reject("conflict")
             active = doc.get("stream")
-            if doc.get("camera_stream", {}).get("state") in LIVE:
+            if not multiplex and doc.get("camera_stream", {}).get("state") in LIVE:
                 reject("conflict")
             cap = doc.get("capability")
             binding = dict(cap["binding"]) if cap else None

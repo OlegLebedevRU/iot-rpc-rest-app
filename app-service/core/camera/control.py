@@ -237,6 +237,8 @@ class CameraControl:
             if selected is not None
             else selection_for_descriptor(epoch.start["descriptor"])
         )
+        if lease.media_channel == "desktop":
+            raise HTTPException(409, "lease_mismatch")
         native = selection is not None
         if native and not monotonic:
             raise HTTPException(422, "camera11_incomplete_revision_bundle")
@@ -316,9 +318,15 @@ class CameraControl:
                 == selection
             ):
                 return {**active, "replayed": True}
-            if (active and active["state"] in LIVE) or doc.get("stream", {}).get(
-                "state"
-            ) in LIVE:
+            if (active and active["state"] in LIVE) or (
+                doc.get("stream", {}).get("state") in LIVE
+                and (
+                    lease.media_channel != "camera"
+                    or not doc["stream"]["start"]["descriptor"]["source_id"].startswith(
+                        "disp:l4rt2-"
+                    )
+                )
+            ):
                 raise HTTPException(409, "stream_conflict")
             if (
                 lease.stream_instance_id is not None

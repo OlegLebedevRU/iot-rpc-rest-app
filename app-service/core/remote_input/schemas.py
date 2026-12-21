@@ -394,6 +394,7 @@ class AgentStatusView(BaseModel):
 
 
 class LeaseStatusView(BaseModel):
+    media_channel: str = "exclusive"
     active: bool
     lease_id: UUID | None = None
     scope: LeaseScope | None = None
@@ -414,6 +415,7 @@ class StatusResponse(BaseModel):
 
 
 class LeaseRequest(StrictBaseModel):
+    channel: Literal["camera", "desktop"] | None = None
     scope: LeaseScope = "input"
     ttl_sec: int | None = Field(default=None, ge=5, le=3600)
     owner_user_id: str | None = None

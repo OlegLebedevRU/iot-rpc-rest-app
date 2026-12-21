@@ -240,8 +240,11 @@ async def get_device_status(
     session: Session_dep,
     request: Request,
     include_video: bool = False,
+    channel: Literal["camera", "desktop"] | None = None,
 ) -> StatusResponse:
-    result = await remote_input_service.get_status(session, sn=sn, org_id=org_id)
+    result = await remote_input_service.get_status(
+        session, sn=sn, org_id=org_id, channel=channel
+    )
     if not include_video or not result.lease.lease_id or result.lease.scope == "view":
         return result
     lease = await _state_owner(result.lease.lease_id, org_id, request)
@@ -277,6 +280,7 @@ async def acquire_lease(
     ttl_sec = body.ttl_sec if body else None
 
     return await remote_input_service.acquire_lease(
+        channel=body.channel if body else None,
         session=session,
         sn=sn,
         org_id=org_id,
@@ -640,6 +644,9 @@ async def post_video_quality(
 
 
 class CameraStartContext(CameraLeaseView12):
+    media_channel: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     video_state: VideoSnapshot | None
 
 
@@ -667,12 +674,17 @@ async def get_video_lease(
         require_active=not modern,
     )
     if modern:
+        if getattr(lease, "media_channel", "exclusive") == "desktop":
+            raise HTTPException(409, "lease_mismatch")
         try:
             authority = await _camera_lease(lease, initialize=True)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from None
         if include_video:
             return CameraStartContext(
+                media_channel="camera"
+                if getattr(lease, "media_channel", "exclusive") == "camera"
+                else None,
                 **authority.model_dump(),
                 video_state=await _optional_video_state(lease, request),
             )

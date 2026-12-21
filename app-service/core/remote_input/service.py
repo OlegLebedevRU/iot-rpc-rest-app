@@ -211,6 +211,7 @@ class RemoteInputService:
         owner_session_id: str = "",
         ttl_sec: int | None = None,
         is_superuser: bool = False,
+        channel: str | None = None,
     ) -> LeaseResponse:
         norm_role = str(owner_role).strip().lower()
         self._validate_role_and_scope(norm_role, scope, is_superuser=is_superuser)
@@ -234,8 +235,24 @@ class RemoteInputService:
             ttl_sec if ttl_sec is not None else settings.remote_input.lease_ttl_sec
         )
 
+        media_channel = "exclusive"
+        if scope == "stream" and channel in ("desktop", "camera"):
+            agent = await self.presence.get(sn)
+            if (
+                agent.online
+                and not agent.stale
+                and "media_channels_v1" in (agent.capabilities or [])
+            ):
+                if (
+                    not owner_session_id
+                    or not owner_user_id
+                    or owner_user_id == "unknown"
+                ):
+                    raise HTTPException(403, "session_required")
+                media_channel = channel
         try:
             lease = await self.leases.acquire(
+                media_channel=media_channel,
                 org_id=org_id,
                 device_id=device_id,
                 sn=sn,
@@ -372,7 +389,9 @@ class RemoteInputService:
         if touched is None:
             raise HTTPException(status_code=404, detail="lease not found or expired")
 
-        if camera3 and touched.stream_instance_id is None:
+        if (
+            camera3 or touched.media_channel != "exclusive"
+        ) and touched.stream_instance_id is None:
             # The acquired publisher lease has not reserved a camera attempt yet.
             # This is lease-only keepalive, never a claimed camera RENEW.
             return self._build_lease_response(touched, renew_status="server_accepted")
@@ -404,15 +423,7 @@ class RemoteInputService:
                 touched.sn, command, ttl_ms=command.expires_at_ms - current_ms
             )
 
-            def renew(doc: dict[str, Any]) -> None:
-                state = doc.get("stream", {})
-                if state.get("start") == start and state.get("state") in (
-                    "starting",
-                    "running",
-                ):
-                    state["start"]["lease_expires_at_ms"] = deadline
-
-            await video_control.store.change(touched.sn, renew)
+            await video_control.store.retain(touched.sn, start, ttl_sec)
             return self._build_lease_response(touched, renew_status="server_accepted")
 
         camera_record = document.get("camera_stream")
@@ -663,6 +674,7 @@ class RemoteInputService:
         session: AsyncSession,
         sn: str,
         org_id: int,
+        channel: str | None = None,
     ) -> StatusResponse:
         device_id = await DeviceRepo.get_device_id(session, sn=sn, org_id=org_id)
         if device_id is None:
@@ -672,10 +684,24 @@ class RemoteInputService:
             )
 
         agent_view = await self.presence.get(sn)
-        active_lease = await self.leases.get_active(sn)
+        active_lease = (
+            await self.leases.get_active(sn, channel) if channel == "desktop" else None
+        )
+        if not active_lease:
+            active_lease = await self.leases.get_active(sn)
+            if (
+                channel == "desktop"
+                and active_lease
+                and active_lease.media_channel == "camera"
+            ):
+                active_lease = None
+        if "media_channels_v1" in (agent_view.capabilities or []):
+            # A single last-writer-wins presence stream cannot describe two publishers.
+            agent_view = agent_view.model_copy(update={"stream": None})
 
         if active_lease is not None and active_lease.is_active():
             lease_view = LeaseStatusView(
+                media_channel=active_lease.media_channel,
                 active=True,
                 lease_id=active_lease.lease_id,
                 scope=active_lease.scope,
@@ -793,6 +819,8 @@ class RemoteInputService:
         if lease.scope not in ("stream", "input"):
             raise HTTPException(status_code=403, detail="scope_not_allowed")
 
+        if lease.media_channel != "exclusive":
+            raise HTTPException(409, "channel_requires_negotiation")
         async with video_control.legacy_start(lease, mode, source_id, profile):
             return await self._start_legacy_stream(lease, mode, source_id, profile)
 

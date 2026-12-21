@@ -65,6 +65,11 @@ class Lease:
     stream_contract_version: int = 1
     # Derived from the same Redis snapshot. Never serialized as lease authority.
     camera_scoped: bool | None = None
+    media_channel: str = "exclusive"
+
+    @property
+    def slot(self) -> str:
+        return slot(self.sn, self.media_channel)
 
     @property
     def issued_at(self) -> datetime:
@@ -118,7 +123,44 @@ def lease_blocks_acquire(lease: Lease, now: datetime) -> bool:
     return lease.is_active(now)
 
 
+def slot(sn: str, channel: str) -> str:
+    if sn.endswith(":desktop"):
+        raise ValueError("reserved channel suffix")
+    return sn + (":desktop" if channel == "desktop" else "")
+
+
+def check_channel(existing: Lease, scope: LeaseScope, channel: str) -> None:
+    require_compatible_scope(existing, scope)
+    if existing.media_channel != channel:
+        raise LeaseConflictError(existing)
+
+
+def check_sibling(
+    other: Lease | None,
+    channel: str,
+    scope: LeaseScope,
+    org: int,
+    device: int,
+    owner: str,
+    session: str,
+) -> None:
+    if other is None or not lease_blocks_acquire(other, datetime.now(UTC)):
+        return
+    if not (
+        scope == other.scope == "stream"
+        and session
+        and owner
+        and owner != "unknown"
+        and {channel, other.media_channel} == {"camera", "desktop"}
+        and (org, device, owner, session)
+        == (other.org_id, other.device_id, other.owner_user_id, other.owner_session_id)
+    ):
+        raise LeaseConflictError(other)
+
+
 def require_compatible_scope(lease: Lease, scope: LeaseScope) -> None:
+    if lease.media_channel != "exclusive" and scope != "stream":
+        raise LeaseConflictError(lease)
     if (lease.scope == "files" or scope == "files") and lease.scope != scope:
         raise LeaseConflictError(lease)
 
@@ -135,6 +177,7 @@ class LeaseRegistryProtocol(Protocol):
         ttl_sec: int,
         scope: LeaseScope = "input",
         owner_session_id: str = "",
+        media_channel: str = "exclusive",
     ) -> Lease: ...
 
     async def confirm_files_stopped(self, lease_id: UUID) -> bool: ...
@@ -158,7 +201,7 @@ class LeaseRegistryProtocol(Protocol):
 
     async def get(self, lease_id: UUID) -> Lease | None: ...
 
-    async def get_active(self, sn: str) -> Lease | None: ...
+    async def get_active(self, sn: str, channel: str = "exclusive") -> Lease | None: ...
 
     async def get_active_by_sn(self, sn: str) -> Lease | None: ...
 
@@ -244,10 +287,23 @@ class LeaseRegistry:
         ttl_sec: int,
         scope: LeaseScope = "input",
         owner_session_id: str = "",
+        media_channel: str = "exclusive",
     ) -> Lease:
         now = datetime.now(UTC)
         async with self._lock:
-            existing_id = self._active_by_sn.get(sn)
+            key = slot(sn, media_channel)
+            sibling = sn if key != sn else slot(sn, "desktop")
+            other_id = self._active_by_sn.get(sibling)
+            check_sibling(
+                self._leases_by_id.get(other_id) if other_id else None,
+                media_channel,
+                scope,
+                org_id,
+                device_id,
+                owner_user_id,
+                owner_session_id,
+            )
+            existing_id = self._active_by_sn.get(key)
             if existing_id is not None:
                 existing = self._leases_by_id.get(existing_id)
                 if existing is not None and lease_blocks_acquire(existing, now):
@@ -258,7 +314,7 @@ class LeaseRegistry:
                     )
                     same_session = existing.owner_session_id == owner_session_id
                     if same_user and same_session:
-                        require_compatible_scope(existing, scope)
+                        check_channel(existing, scope, media_channel)
                         if not existing.is_active(now) or existing.scope == "files":
                             raise LeaseConflictError(existing)
                         # Idempotent re-acquire
@@ -286,7 +342,7 @@ class LeaseRegistry:
                     else:
                         raise LeaseConflictError(existing)
                 # If expired/revoked, remove stale mapping
-                self._active_by_sn.pop(sn, None)
+                self._active_by_sn.pop(key, None)
 
             lease_id = uuid4()
             expires_at = now + timedelta(seconds=ttl_sec)
@@ -300,6 +356,7 @@ class LeaseRegistry:
                 owner_role=owner_role,
                 scope=scope,
                 owner_session_id=owner_session_id,
+                media_channel=media_channel,
                 stream_mode=stream_mode,
                 created_at=now,
                 expires_at=expires_at,
@@ -307,7 +364,7 @@ class LeaseRegistry:
                 ttl_sec=ttl_sec,
             )
             self._leases_by_id[lease_id] = lease
-            self._active_by_sn[sn] = lease_id
+            self._active_by_sn[key] = lease_id
 
         log.info(
             "Lease acquired: lease_id=%s sn=%s device_id=%s org_id=%s owner=%s scope=%s expires_at=%s",
@@ -327,8 +384,8 @@ class LeaseRegistry:
             if lease is None or lease.scope != "files" or not lease.revoked_reason:
                 return False
             lease.stream_state = "fm_stopped"
-            if self._active_by_sn.get(lease.sn) == lease_id:
-                self._active_by_sn.pop(lease.sn, None)
+            if self._active_by_sn.get(lease.slot) == lease_id:
+                self._active_by_sn.pop(lease.slot, None)
             return True
 
     async def touch(self, lease_id: UUID, ttl_sec: int) -> Lease | None:
@@ -364,8 +421,11 @@ class LeaseRegistry:
             if lease.revoked_reason is not None:
                 return lease
             lease.revoked_reason = reason
-            if self._active_by_sn.get(lease.sn) == lease_id and lease.scope != "files":
-                self._active_by_sn.pop(lease.sn, None)
+            if (
+                self._active_by_sn.get(lease.slot) == lease_id
+                and lease.scope != "files"
+            ):
+                self._active_by_sn.pop(lease.slot, None)
             self._active_ws_leases.discard(lease_id)
             listeners = list(lease.listeners)
 
@@ -411,10 +471,10 @@ class LeaseRegistry:
         async with self._lock:
             return self._leases_by_id.get(lease_id)
 
-    async def get_active(self, sn: str) -> Lease | None:
+    async def get_active(self, sn: str, channel: str = "exclusive") -> Lease | None:
         now = datetime.now(UTC)
         async with self._lock:
-            lease_id = self._active_by_sn.get(sn)
+            lease_id = self._active_by_sn.get(slot(sn, channel))
             if lease_id is None:
                 return None
             lease = self._leases_by_id.get(lease_id)
@@ -503,6 +563,7 @@ def _lease_to_dict(lease: Lease) -> dict[str, str]:
         "org_id": str(lease.org_id),
         "device_id": str(lease.device_id),
         "sn": lease.sn,
+        "media_channel": lease.media_channel,
         "owner_user_id": lease.owner_user_id,
         "owner_role": lease.owner_role,
         "scope": str(lease.scope),
@@ -543,6 +604,7 @@ def _dict_to_lease(
         org_id=int(d["org_id"]),
         device_id=int(d["device_id"]),
         sn=d["sn"],
+        media_channel=d.get("media_channel", "exclusive"),
         owner_user_id=d["owner_user_id"],
         owner_role=d["owner_role"],
         scope=d.get("scope", "input"),  # type: ignore
@@ -671,16 +733,36 @@ class RedisLeaseRegistry:
         ttl_sec: int,
         scope: LeaseScope = "input",
         owner_session_id: str = "",
+        media_channel: str = "exclusive",
     ) -> Lease:
         now = datetime.now(UTC)
-        active_key = f"l4d:lease:active:{sn}"
+        key = slot(sn, media_channel)
+        active_key = f"l4d:lease:active:{key}"
+        sibling = sn if key != sn else slot(sn, "desktop")
+        sibling_key = f"l4d:lease:active:{sibling}"
         client = self._client
 
         for attempt in range(5):
             try:
                 async with client.pipeline(transaction=True) as pipe:
-                    await pipe.watch(active_key)
-                    existing_id_str = cast(str | None, await pipe.get(active_key))
+                    await pipe.watch(active_key, sibling_key)
+                    existing_id_str, other_id = cast(
+                        list[str | None], await pipe.mget(active_key, sibling_key)
+                    )
+                    if other_id:
+                        other_key = f"l4d:lease:{other_id}"
+                        await pipe.watch(other_key)
+                        other = await pipe.hgetall(other_key)
+                        if other:
+                            check_sibling(
+                                _decoded(other),
+                                media_channel,
+                                scope,
+                                org_id,
+                                device_id,
+                                owner_user_id,
+                                owner_session_id,
+                            )
                     if existing_id_str is not None:
                         existing_hash_key = f"l4d:lease:{existing_id_str}"
                         # Revocation mutates the hash while deliberately retaining the
@@ -702,7 +784,7 @@ class RedisLeaseRegistry:
                                     existing.owner_session_id == owner_session_id
                                 )
                                 if same_user and same_session:
-                                    require_compatible_scope(existing, scope)
+                                    check_channel(existing, scope, media_channel)
                                     if (
                                         not existing.is_active(now)
                                         or existing.scope == "files"
@@ -764,6 +846,7 @@ class RedisLeaseRegistry:
                         owner_role=owner_role,
                         scope=scope,
                         owner_session_id=owner_session_id,
+                        media_channel=media_channel,
                         stream_mode=stream_mode,
                         created_at=now,
                         expires_at=expires_at,
@@ -852,7 +935,7 @@ class RedisLeaseRegistry:
                     now = datetime.now(UTC)
                     if not lease.is_active(now):
                         return None
-                    active_key = f"l4d:lease:active:{lease.sn}"
+                    active_key = f"l4d:lease:active:{lease.slot}"
                     await pipe.watch(active_key)
                     if await pipe.get(active_key) != str(lease_id):
                         return None
@@ -942,7 +1025,7 @@ class RedisLeaseRegistry:
                         raise PermissionError("Lease owner mismatch")
                     if lease.revoked_reason is not None:
                         return lease
-                    active = f"l4d:lease:active:{lease.sn}"
+                    active = f"l4d:lease:active:{lease.slot}"
                     await pipe.watch(active)
                     current = await pipe.get(active)
                     if observed is not None and current != str(lease_id):
@@ -1007,9 +1090,9 @@ class RedisLeaseRegistry:
         raw = await self._client.hgetall(f"l4d:lease:{lease_id}")
         return _decoded(raw) if raw else None
 
-    async def get_active(self, sn: str) -> Lease | None:
+    async def get_active(self, sn: str, channel: str = "exclusive") -> Lease | None:
         now = datetime.now(UTC)
-        active_key = f"l4d:lease:active:{sn}"
+        active_key = f"l4d:lease:active:{slot(sn, channel)}"
         client = self._client
         try:
             active_id = await client.get(active_key)
@@ -1098,7 +1181,7 @@ class RedisLeaseRegistry:
                     continue
                 # A concurrent write may have won the WATCH race. Recheck
                 # while the original pointer exists, never a successor.
-                if await self._client.get(f"l4d:lease:active:{lease.sn}") != str(
+                if await self._client.get(f"l4d:lease:active:{lease.slot}") != str(
                     lease.lease_id
                 ):
                     continue
@@ -1149,12 +1232,10 @@ class RedisLeaseRegistry:
                     if not raw:
                         return False
                     if connected:
-                        if (
-                            raw.get("ws_connected") == "1"
-                            or not _decoded(raw).is_active()
-                        ):
+                        current = _decoded(raw)
+                        if raw.get("ws_connected") == "1" or not current.is_active():
                             return False
-                        active = f"l4d:lease:active:{raw['sn']}"
+                        active = f"l4d:lease:active:{current.slot}"
                         await pipe.watch(active)
                         if await pipe.get(active) != str(lease_id):
                             return False
