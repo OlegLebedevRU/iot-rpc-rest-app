@@ -441,7 +441,11 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
             updates = []
 
             def trace(conn, cursor, statement, params, ctx, many):
-                if statement.startswith("UPDATE tb_camera_authorities"):
+                # The disposable schema qualifies the table on PostgreSQL.
+                if (
+                    statement.startswith("UPDATE ")
+                    and "tb_camera_authorities" in statement.partition(" SET ")[0]
+                ):
                     updates.append(statement)
 
             event.listen(engine.sync_engine, "before_cursor_execute", trace)
