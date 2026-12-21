@@ -466,21 +466,37 @@ class CameraControl:
                 reason="camera_start_unconfirmed",
             )
             await self.clear_lease(service, epoch)
-            try:
-                command_stop = (
-                    await camera_runtime.command("stop", epoch)
-                    if monotonic
-                    else stop_command(epoch, int(time.time() * 1000))
-                )
-                await asyncio.wait_for(
-                    send(lease.sn, command_stop, ttl_ms=5000), timeout=5
-                )
-            except Exception:
-                log.warning(
-                    "Camera STOP after failed START was not confirmed, relying on lease expiry",
-                    exc_info=True,
-                )
+            await self._send_stop(epoch, monotonic, send, cleanup=True)
             raise
+
+    @staticmethod
+    async def _send_stop(
+        epoch: CameraEpoch, monotonic: bool, send, *, cleanup: bool = False
+    ) -> bool:
+        from core.camera.runtime import camera_runtime
+
+        try:
+            if monotonic:
+                try:
+                    command = await camera_runtime.command("stop", epoch)
+                except ValueError as exc:
+                    if str(exc) != "camera_stream_not_live":
+                        raise
+                    return False
+            else:
+                command = stop_command(epoch, int(time.time() * 1000))
+            await asyncio.wait_for(
+                send(epoch.identity["sn"], command, ttl_ms=5000), timeout=5
+            )
+            return True
+        except Exception:
+            if not cleanup:
+                raise
+            log.warning(
+                "Camera STOP during cleanup failed, relying on lease expiry",
+                exc_info=True,
+            )
+            return False
 
     async def stop(self, service, lease, payload: dict, send) -> dict:
         record = await self.record(lease.sn)
@@ -492,23 +508,16 @@ class CameraControl:
         if record["state"] not in LIVE:
             return record
         await self.update(epoch, state="stopping", result="stopping")
-        if record.get("admission_revision"):
-            from core.camera.runtime import camera_runtime
-
-            try:
-                command = await camera_runtime.command("stop", epoch)
-            except ValueError as exc:
-                if str(exc) != "camera_stream_not_live":
-                    raise
-                await self.update(
-                    epoch, state="stopped", result="stopped", reason="lease_invalid"
-                )
+        if not await self._send_stop(
+            epoch, bool(record.get("admission_revision")), send
+        ):
+            await self.update(
+                epoch, state="stopped", result="stopped", reason="lease_invalid"
+            )
+            if (
+                service is not None
+            ):  # Lease revocation also calls stop without a service.
                 await self.clear_lease(service, epoch)
-                command = None
-        else:
-            command = stop_command(epoch, int(time.time() * 1000))
-        if command is not None:
-            await asyncio.wait_for(send(lease.sn, command, ttl_ms=5000), timeout=5)
         # Wait for terminal evidence/watchdog; publication is not STOP completion.
         current = await self.record(lease.sn)
         if current is None:
@@ -613,19 +622,9 @@ class CameraControl:
                 timestamp=datetime.now(UTC).isoformat(),
             )
         )
-        try:
-            if record.get("admission_revision"):
-                from core.camera.runtime import camera_runtime
-
-                command = await camera_runtime.command("stop", epoch)
-            else:
-                command = stop_command(epoch, int(time.time() * 1000))
-            await asyncio.wait_for(send(sn, command, ttl_ms=5000), timeout=5)
-        except Exception:
-            log.warning(
-                "Camera STOP during cleanup failed, relying on lease expiry",
-                exc_info=True,
-            )
+        await self._send_stop(
+            epoch, bool(record.get("admission_revision")), send, cleanup=True
+        )
         return True
 
     async def cleanup(self, service, send) -> None:

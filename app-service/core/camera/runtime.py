@@ -145,6 +145,10 @@ class CameraRuntime:
         )
         async with lock as (row, now):
             state = row.state
+            # STOP retires active before sending. Cleanup can race the terminal
+            # event, but must never jump an earlier job (in particular START).
+            if action == "stop" and not state["jobs"] and state["active"] is None:
+                raise ValueError("camera_stream_not_live")
             if (
                 action == "ack"
                 and value["command_id"] not in state["command_order"]

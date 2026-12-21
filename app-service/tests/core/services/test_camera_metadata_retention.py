@@ -489,3 +489,39 @@ async def test_live_check_expires_and_cannot_recache_after_invalidation(monkeypa
     assert not await check.valid(12, key, True)
     check.reset()
     assert not check.online
+
+
+@pytest.mark.anyio
+async def test_retired_stop_skips_job_unless_queued_start(environment, monkeypatch):
+    e = environment
+    state = e.store.row.state
+    assert state["active"] is None and not state["jobs"]
+
+    def queued(*args, **kwargs):
+        raise RuntimeError("queued_in_order")
+
+    monkeypatch.setattr(issuer, "enqueue", queued)
+    with pytest.raises(ValueError, match="camera_stream_not_live"):
+        await e.runtime.submit(runtime_tests.SN, "stop", {})
+    e.store.row.state["jobs"].append({"action": "start"})
+    with pytest.raises(RuntimeError, match="queued_in_order"):
+        await e.runtime.submit(runtime_tests.SN, "stop", {})
+
+
+@pytest.mark.anyio
+async def test_stop_cleanup_only_tolerates_retired_camera(
+    camera_env, monkeypatch, caplog
+):
+    epoch = epoch_of(camera_env.record)
+    command = AsyncMock(side_effect=ValueError("camera_stream_not_live"))
+    monkeypatch.setattr(issuer.camera_runtime, "command", command)
+    send = AsyncMock()
+    assert not await camera_control._send_stop(epoch, True, send, cleanup=True)
+    send.assert_not_awaited()
+    assert "Camera STOP" not in caplog.text
+    command.side_effect = None
+    send.side_effect = ConnectionError()
+    with pytest.raises(ConnectionError):
+        await camera_control._send_stop(epoch, True, send)
+    assert not await camera_control._send_stop(epoch, True, send, cleanup=True)
+    assert "Camera STOP during cleanup failed" in caplog.text
