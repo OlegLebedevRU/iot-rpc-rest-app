@@ -21,6 +21,45 @@ from core.models.db_helper import db_helper
 HISTORY = {"commands": "command_order", "results": "result_order"}
 
 
+LIVE = frozenset(("jobs", "outbox", "active", "ready", "pending"))
+
+
+def split(state: dict) -> tuple[dict, dict]:
+    """The scheduler and renewal writes touch only the first JSONB column."""
+    live = {k: state[k] for k in LIVE}
+    context = {
+        k: v
+        for k, v in state.items()
+        if k not in LIVE and k not in HISTORY and k != "version"
+    }
+    if live["active"] is not None:
+        live["active"] = live["active"].copy()
+        context["start"] = live["active"].pop("start")
+    return {"version": 4, **live}, context
+
+
+def combine(raw: dict, context: dict | None) -> dict:
+    """Reconstruct v3 before validation. Mixed storage formats fail closed."""
+    if not isinstance(raw, dict) or raw.get("version") != 4:
+        if context is not None:
+            raise ValueError("camera_authority_corrupt")
+        return raw
+    if (
+        type(raw["version"]) is not int
+        or raw.keys() != LIVE | {"version"}
+        or not isinstance(context, dict)
+        or raw.keys() & context.keys()
+        or ("start" in context) != (raw["active"] is not None)
+    ):
+        raise ValueError("camera_authority_corrupt")
+    state = {**context, **raw, "version": 3}
+    if (active := state["active"]) is not None:
+        if not isinstance(active, dict) or "start" in active:
+            raise ValueError("camera_authority_corrupt")
+        state["active"] = {**active, "start": state.pop("start")}
+    return state
+
+
 def project(raw: dict, receipt: tuple[str, str, dict] | None = None) -> dict:
     """v3 keeps ordered references only. Legacy documents must pass full validation."""
     if not isinstance(raw, dict) or raw.get("version") != 3:
@@ -62,10 +101,12 @@ async def hydrate(
 
 async def persist(
     session: AsyncSession, sn: str, original: dict, state: dict, legacy: bool
-) -> dict:
+) -> None:
     rows = []
     retired = []
     for kind, order in HISTORY.items():
+        if not legacy and not state[kind] and state[order] == original[order]:
+            continue
         old = set(original[order]) if not legacy else set()
         current = set(state[order])
         missing = current - old - state[kind].keys()
@@ -96,7 +137,6 @@ async def persist(
         )
     elif trim is not None:
         await session.execute(trim.execution_options(synchronize_session=False))
-    return {**{k: v for k, v in state.items() if k not in HISTORY}, "version": 3}
 
 
 class AuthorityStore:
@@ -123,7 +163,8 @@ class AuthorityStore:
             if pair is None:
                 raise ValueError("camera_authority_not_provisioned")
             row, now = pair
-            raw = row.state
+            stored = row.state
+            raw = combine(stored, row.issuer_context)
             original = project(raw)
             legacy = raw["version"] != 3
             if not legacy:
@@ -145,11 +186,12 @@ class AuthorityStore:
             else:
                 row.state = copy.deepcopy(original)
             yield row, now
-            if legacy or row.state != original:
-                load_state(row.state, detached=True, projected=not legacy)
-                row.state = await persist(session, sn, original, row.state, legacy)
-            else:
-                row.state = raw
+            # Restore the ORM snapshot before any history DML can autoflush it.
+            updated, row.state = row.state, stored
+            if stored["version"] != 4 or updated != original:
+                load_state(updated, detached=True, projected=not legacy)
+                await persist(session, sn, original, updated, legacy)
+                row.state, row.issuer_context = split(updated)
 
     async def get(self, sn: str) -> dict:
         """Live snapshot with ID indexes. Use poll to retrieve a receipt."""
@@ -158,6 +200,7 @@ class AuthorityStore:
                 await session.execute(
                     select(
                         CameraAuthority.state,
+                        CameraAuthority.issuer_context,
                         CameraAuthority.owner,
                         CameraAuthority.owner_until > func.now(),
                     ).where(CameraAuthority.sn == sn)
@@ -165,8 +208,8 @@ class AuthorityStore:
             ).one_or_none()
         if row is None:
             raise ValueError("camera_authority_not_provisioned")
-        raw, owner, current = row
-        state = project(raw)
+        raw, context, owner, current = row
+        state = project(combine(raw, context))
         # A process pulse can describe idle enrollment, never restore a stream.
         if (
             state["enrolled"]
@@ -182,7 +225,11 @@ class AuthorityStore:
         """Read authority and one receipt from the same MVCC snapshot."""
         kind = "commands" if ack else "results"
         query = (
-            select(CameraAuthority.state, CameraHistory.payload)
+            select(
+                CameraAuthority.state,
+                CameraAuthority.issuer_context,
+                CameraHistory.payload,
+            )
             .outerjoin(
                 CameraHistory,
                 and_(
@@ -197,7 +244,8 @@ class AuthorityStore:
             row = (await session.execute(query)).one_or_none()
             if row is None:
                 raise ValueError("camera_authority_not_provisioned")
-            raw, payload = row
+            stored, context, payload = row
+            raw = combine(stored, context)
             state = project(raw, (kind, key, payload) if payload is not None else None)
             if raw["version"] == 3 and (key in state[HISTORY[kind]]) != (
                 payload is not None

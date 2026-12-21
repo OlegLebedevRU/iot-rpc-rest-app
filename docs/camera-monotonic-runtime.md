@@ -42,17 +42,22 @@ authorized descriptor/binding, bounded request/result queues and command outbox.
 There is no TTL on counters or retired boot identities. A missing/version-invalid
 authority row fails closed; handlers never recreate it from hello/presence.
 
-Migration0013 seeds existing devices and an INSERT trigger initializes genuinely
+Migration 0013 seeds existing devices and an INSERT trigger initializes genuinely
 new device records. A device UPDATE/upsert cannot restore an erased authority
 row. Authority rows are retained independently of device deletion; an INSERT
 for an already known SN preserves its existing authority via ON CONFLICT rather
 than resetting it. Existing device CRUD is not blocked by a new foreign key.
 Retiring/renaming an SN requires explicit camera identity lifecycle handling.
-Downgrade intentionally refuses to erase authority state. Roll back application
-code after draining admissions; retain this additive table and its trigger.
+Migration 0015 adds bounded receipt history. Migration 0016 adds a nullable
+issuer_context column. The first locked transaction converts v1 through v3
+to v4. The state column retains work queues and live deadlines. Configuration,
+admission floors, history indexes and the original START share issuer_context
+on the same locked row. Readers validate the combined snapshot. Both app1 and
+camera-runtime must understand v4 once a row is converted. Use forward releases
+only and retain the insert trigger.
 
 Every worker can enqueue requests. PostgreSQL `SELECT FOR UPDATE` serializes
-per-SN mutations. One process owns each issuer epoch, with a10-second renewable
+per-SN mutations. One process owns each issuer epoch, with a 10-second renewable
 database ownership fence. Its clock exports wall_ms0 + locally elapsed monotonic
 milliseconds, never newly sampled UTC. Process identity is generated after fork.
 The background worker scans at100ms intervals, at most256 candidates per scan;

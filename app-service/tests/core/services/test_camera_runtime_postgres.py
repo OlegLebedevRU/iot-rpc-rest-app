@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from core.camera.authority_state import load_state
 from core.camera.runtime_state import initial_state
-from core.camera.runtime_store import AuthorityStore
+from core.camera.runtime_store import AuthorityStore, combine
 from core.models.camera_authority import CameraAuthority, CameraHistory
 from core.models.devices import Device
 from sqlalchemy import Table, func, insert, select
@@ -138,15 +138,17 @@ async def test_real_migration_seeds_and_only_new_device_insert_creates_authority
                 module.upgrade()
 
             await connection.run_sync(upgrade)
-            history_path = next(path.parent.glob("*0015_camera_history.py"))
-            history_spec = importlib.util.spec_from_file_location(
-                "camera_history", history_path
-            )
-            assert history_spec and history_spec.loader
             authority_module = module
-            module = importlib.util.module_from_spec(history_spec)
-            history_spec.loader.exec_module(module)
-            await connection.run_sync(upgrade)
+            for revision in ("0015_camera_history", "0016_camera_context"):
+                migration = next(path.parent.glob(f"*{revision}.py"))
+                item = importlib.util.spec_from_file_location(revision, migration)
+                assert item and item.loader
+                module = importlib.util.module_from_spec(item)
+                item.loader.exec_module(module)
+                await connection.run_sync(upgrade)
+            assert (
+                await connection.scalar(select(CameraAuthority.issuer_context)) is None
+            )
             assert (
                 await connection.scalar(text("select count(*) from tb_camera_history"))
                 == 0
@@ -358,7 +360,14 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
         from sqlalchemy import delete, select
 
         async with sessions() as session, session.begin():
-            compact = await session.scalar(select(CameraAuthority.state))
+            hot, context = (
+                await session.execute(
+                    select(CameraAuthority.state, CameraAuthority.issuer_context)
+                )
+            ).one()
+            assert hot["version"] == 4 and "configured" not in hot
+            assert context and "start" in context and "active" not in context
+            compact = combine(hot, context)
             assert (
                 compact
                 and compact["version"] == 3
@@ -369,7 +378,9 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
             for record in await session.scalars(select(CameraHistory)):
                 legacy[record.kind][record.key] = record.payload
             await session.execute(delete(CameraHistory))
-            await session.execute(update(CameraAuthority).values(state=legacy))
+            await session.execute(
+                update(CameraAuthority).values(state=legacy, issuer_context=None)
+            )
         with pytest.raises(RuntimeError, match="cancel transfer"):
             async with store.locked(sn):
                 raise RuntimeError("cancel transfer")
@@ -403,8 +414,38 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
             from core.camera.runtime_wire import CameraRuntimeCommand
 
             monkeypatch.setattr("core.camera.runtime.retain_live", AsyncMock())
-            await asyncio.sleep(0.06)
+            from sqlalchemy import event
+
+            # Reopen an existing live v3 row, including both history indexes.
+            async with sessions() as session, session.begin():
+                hot, context = (
+                    await session.execute(
+                        select(CameraAuthority.state, CameraAuthority.issuer_context)
+                    )
+                ).one()
+                await session.execute(
+                    update(CameraAuthority).values(
+                        state=combine(hot, context), issuer_context=None
+                    )
+                )
             snapshot = await store.get(sn)
+            assert context is not None
+            async with store.locked(sn):
+                pass
+            assert await store.get(sn) == snapshot
+            async with sessions() as session:
+                assert (
+                    await session.scalar(select(CameraAuthority.issuer_context))
+                    == context
+                )
+            updates = []
+
+            def trace(conn, cursor, statement, params, ctx, many):
+                if statement.startswith("UPDATE tb_camera_authorities"):
+                    updates.append(statement)
+
+            event.listen(engine.sync_engine, "before_cursor_execute", trace)
+            await asyncio.sleep(0.06)
             live = await runtime.submit(
                 sn,
                 "renew_live",
@@ -427,6 +468,23 @@ async def test_real_postgres_actor_takeover_preserves_floors_and_fences_egress(
             ).result == "renewed"
             current = await store.get(sn)
             assert current["active"]["renewal"]["ack"] == receipt
+            event.remove(engine.sync_engine, "before_cursor_execute", trace)
+            assert len(updates) == 4
+            assert all("issuer_context" not in sql for sql in updates)
+            async with sessions() as session:
+                hot, after = (
+                    await session.execute(
+                        select(CameraAuthority.state, CameraAuthority.issuer_context)
+                    )
+                ).one()
+                assert hot["active"]["renewal"]["ack"] == receipt and after == context
+                for invalid in (
+                    None,
+                    {**context, "active": None},
+                    {k: v for k, v in context.items() if k != "start"},
+                ):
+                    with pytest.raises(ValueError, match="authority_corrupt"):
+                        combine(hot, invalid)
             for index in ("command_order", "result_order"):
                 assert current[index] == snapshot[index]
         from sqlalchemy import event
