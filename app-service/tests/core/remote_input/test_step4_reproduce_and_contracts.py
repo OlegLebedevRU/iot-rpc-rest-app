@@ -1,13 +1,11 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import HTTPException
-from pydantic import ValidationError
-
 from core.remote_input.leases import LeaseRegistry
 from core.remote_input.mqtt_bridge import handle_device_ctl_message
 from core.remote_input.pending import PendingCommandRegistry
@@ -20,6 +18,8 @@ from core.remote_input.schemas import (
     CtlStreamEvent,
 )
 from core.remote_input.service import RemoteInputService
+from fastapi import HTTPException
+from pydantic import ValidationError
 
 
 def test_f1_ctl_lease_renew_wire_format_has_command_id():
@@ -82,7 +82,7 @@ async def test_publisher_boundary_sends_canonical_command_id():
 
         assert mock_pub.call_count == 1
         kwargs = mock_pub.call_args[1]
-        body = kwargs["message"]
+        body = json.loads(kwargs["message"])
         assert "command_id" in body
         assert body["command_id"] == "831028de-8f1a-42b9-986a-6a2ee4e5e578"
         assert str(kwargs["correlation_id"]) == "831028de-8f1a-42b9-986a-6a2ee4e5e578"

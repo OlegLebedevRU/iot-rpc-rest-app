@@ -124,3 +124,61 @@ async def test_ack_delay_does_not_block_key_up_or_replay_on_disconnect(monkeypat
             and current.scope == "stream"
             and current.stream_instance_id == lease.stream_instance_id
         )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "event",
+    ["mouse_click", "mouse_wheel", "mouse_drag", "shortcut_action", "key_event"],
+)
+async def test_all_socket_actions_recheck_binding_without_loading_lease(
+    monkeypatch, event
+):
+    service, leases, lease = await desktop()
+    monkeypatch.setattr(
+        leases, "get", AsyncMock(side_effect=AssertionError("full read"))
+    )
+    monkeypatch.setattr(service, "check_consumer_compatibility", AsyncMock())
+    send = AsyncMock()
+    monkeypatch.setattr("core.remote_input.service.send_ctl_command", send)
+    await leases._client.hset(f"l4d:lease:{lease.lease_id}", "ws_owner", "new-socket")
+    args = {"lease_id": lease.lease_id, "org_id": lease.org_id, "socket_lease": lease}
+    with pytest.raises(HTTPException) as exc:
+        if event == "mouse_click":
+            await service.mouse_click(**args, x=0, y=0)
+        elif event == "key_event":
+            await service.key_event(**args, kind="down", vk=37)
+        elif event == "shortcut_action":
+            await service.shortcut_action(**args, action="alt_f4")
+        else:
+            await service.mouse_action(
+                **args, action=event, x=0, y=0, to_x=1, to_y=1, delta=1
+            )
+    assert exc.value.status_code == 409 and exc.value.detail == "lease inactive"
+    send.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_socket_and_rest_share_click_bucket_and_require_matching_source(
+    monkeypatch,
+):
+    from core.config import settings
+    from core.remote_input.pending import PendingResult
+
+    service, _, lease = await desktop()
+    monkeypatch.setattr(settings.remote_input, "click_rate_per_sec", 1)
+
+    async def ack(sn, cmd, ttl):
+        await service.pending.resolve(
+            cmd.command_id, PendingResult("injected"), lease.lease_id
+        )
+
+    monkeypatch.setattr("core.remote_input.service.send_ctl_command", ack)
+    args = {"lease_id": lease.lease_id, "org_id": lease.org_id, "x": 1, "y": 2}
+    with pytest.raises(HTTPException) as err:
+        await service.mouse_click(**args, desktop_id="screen", source_id="other")
+    assert err.value.detail == "desktop_mismatch"
+    assert (await service.mouse_click(**args, socket_lease=lease)).result == "injected"
+    with pytest.raises(HTTPException) as err:
+        await service.mouse_click(**args)
+    assert err.value.status_code == 429

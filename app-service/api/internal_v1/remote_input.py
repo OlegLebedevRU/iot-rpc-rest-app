@@ -1251,18 +1251,17 @@ async def _serve_input(
         "caller_session_id": lease.owner_session_id,
     }
 
-    async def dispatch(msg, published: asyncio.Event) -> None:
+    async def dispatch(msg, published: asyncio.Event | None = None) -> None:
         try:
             args: dict[str, Any] = dict(
                 owner,
+                socket_lease=lease,
                 desktop_id=msg.desktop_id or lease.selected_desktop_id,
                 source_id=msg.source_id,
                 stream_instance_id=msg.stream_instance_id or lease.stream_instance_id,
             )
             if isinstance(msg, WsPointerMove):
-                await remote_input_service.pointer_move(
-                    **args, x=msg.x, y=msg.y, socket_lease=lease
-                )
+                await remote_input_service.pointer_move(**args, x=msg.x, y=msg.y)
                 return
             if isinstance(msg, (WsMouseDrag, WsMouseWheel)):
                 await remote_input_service.mouse_action(
@@ -1311,14 +1310,13 @@ async def _serve_input(
             )
         except asyncio.QueueShutDown:
             return
-        except (
-            Exception
-        ) as exc:  # noqa: BLE001 - stop this socket on any publish failure
+        except Exception as exc:  # noqa: BLE001 - close on any publish failure
             log.warning("Input dispatch failed: %s", type(exc).__name__)
             commands.clear()
             await outgoing_queue.put(None)
         finally:
-            published.set()
+            if published is not None:
+                published.set()
 
     async def command_worker() -> None:
         while True:
@@ -1333,14 +1331,14 @@ async def _serve_input(
                         continue
                     await outgoing_queue.put(None)
                     return
-                published = asyncio.Event()
                 if isinstance(msg, (WsMouseClick, WsKeyEvent, WsShortcutAction)):
+                    published = asyncio.Event()
                     task = asyncio.create_task(dispatch(msg, published))
                     pending.add(task)
                     task.add_done_callback(pending.discard)
                     await published.wait()
                 else:
-                    await dispatch(msg, published)
+                    await dispatch(msg)
             ready.clear()
 
     async def presence_worker() -> None:

@@ -16,6 +16,19 @@ from core.signals import relay
 
 _reply = TypeAdapter(CtlAck | CtlNack)
 
+# Revocation must not interleave with forwarding. Older agents omit lease_id,
+# but their registered route must still match the active lease. Retain the
+# short-lived route as a duplicate registration guard until its original TTL.
+_FORWARD = """
+local route = redis.call('GET', KEYS[1])
+if not route then return 0 end
+local channel, lease, sn = string.match(route, '^([^|]+)|([^|]*)|(.*)$')
+if sn ~= ARGV[1] then return 0 end
+if ARGV[2] ~= '' and ARGV[2] ~= lease then return 0 end
+if lease ~= '' and redis.call('GET', KEYS[2]) ~= lease then return 0 end
+return redis.call('PUBLISH', channel, ARGV[3])
+"""
+
 
 @dataclass(slots=True)
 class PendingResult:
@@ -78,9 +91,12 @@ class PendingCommandRegistry:
 
     def __init__(self) -> None:
         self._pending: dict[UUID, PendingCommand] = {}
+        self._by_lease: dict[UUID, set[UUID]] = {}
         self._lock = asyncio.Lock()
         self.channel: str | None = None
         self.forward = False
+        self._client: object | None = None
+        self._forward: Any = None
 
     async def listen(self) -> asyncio.Task:
         # Construct only after fork. A replacement must never inherit an inbox.
@@ -130,20 +146,18 @@ class PendingCommandRegistry:
             if ack.lease_id is None:
                 return False
             key += ":desktop"
-        route, active = await client.mget(f"app1:ctl:{ack.command_id}", key)
-        if not isinstance(route, str) or not route:
-            return False
-        channel, lease, sn = route.split("|", 2)
-        # Older agents may omit lease_id. Bind the reply to the registered
-        # lease and the current active pointer even in that case.
-        if (
-            sn != ack.sn
-            or (lease and active != lease)
-            or (ack.lease_id is not None and str(ack.lease_id) != lease)
-        ):
-            return False
+        if self._client is not client:
+            self._forward = client.register_script(_FORWARD)
+            self._client = client
         return bool(
-            await client.publish(channel, ack.model_dump_json(exclude_none=True))
+            await self._forward(
+                keys=[f"app1:ctl:{ack.command_id}", key],
+                args=[
+                    ack.sn,
+                    str(ack.lease_id or ""),
+                    ack.model_dump_json(exclude_none=True),
+                ],
+            )
         )
 
     async def register(
@@ -161,7 +175,7 @@ class PendingCommandRegistry:
                 raise RuntimeError("Max total pending commands limit exceeded")
             if (
                 lease_id is not None
-                and sum(cmd.lease_id == lease_id for cmd in self._pending.values())
+                and len(self._by_lease.get(lease_id, ()))
                 >= settings.remote_input.pending_max_per_lease
             ):
                 raise RuntimeError("Max pending commands limit per lease exceeded")
@@ -177,6 +191,8 @@ class PendingCommandRegistry:
                 command_id, lease_id, sn, cmd_type, time.monotonic(), future, timeout
             )
             self._pending[command_id] = cmd
+            if lease_id is not None:
+                self._by_lease.setdefault(lease_id, set()).add(command_id)
         try:
             if self.channel:
                 registered = await redis_helper.get_client().set(
@@ -208,6 +224,11 @@ class PendingCommandRegistry:
     def _discard(self, cmd: PendingCommand) -> None:
         if self._pending.get(cmd.command_id) is cmd:
             del self._pending[cmd.command_id]
+            if cmd.lease_id is not None:
+                ids = self._by_lease[cmd.lease_id]
+                ids.remove(cmd.command_id)
+                if not ids:
+                    del self._by_lease[cmd.lease_id]
 
     def _timeout(self, cmd: PendingCommand) -> None:
         self._discard(cmd)
@@ -236,7 +257,7 @@ class PendingCommandRegistry:
     async def cancel_for_lease(
         self, lease_id: UUID, reason: str = "lease_revoked"
     ) -> int:
-        commands = [c for c in self._pending.values() if c.lease_id == lease_id]
+        commands = [self._pending[key] for key in self._by_lease.get(lease_id, ())]
         for cmd in commands:
             self._finish(
                 cmd, PendingResult("unconfirmed", reason, f"Cancelled: {reason}")

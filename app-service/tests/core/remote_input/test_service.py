@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -408,6 +409,15 @@ async def test_publisher_send_ctl_command():
         kwargs = mock_pub.call_args.kwargs
         assert kwargs["routing_key"] == "srv.SN9999.ctl"
         assert kwargs["correlation_id"] == cid
+        from faststream.rabbit.parser import AioPikaParser
+
+        wire = await AioPikaParser.encode_message(
+            **{k: v for k, v in kwargs.items() if k != "routing_key"}
+        )
+        assert isinstance(kwargs["message"], bytes)
+        assert wire.body == kwargs["message"]
+        assert wire.content_type == "application/json"
+        assert json.loads(wire.body) == cmd.model_dump(mode="json")
         from datetime import timedelta
 
         assert kwargs["expiration"] == timedelta(seconds=5)
@@ -701,7 +711,7 @@ async def test_keepalive_publishes_ctl_lease_renew(service_env):
         call_kwargs = mock_pub.call_args[1]
         assert call_kwargs["routing_key"] == "srv.SN_KEEPALIVE.ctl"
 
-        payload = call_kwargs["message"]
+        payload = json.loads(call_kwargs["message"])
         assert payload["type"] == "lease_renew"
         assert payload["v"] == 1
         assert "command_id" in payload
@@ -742,3 +752,34 @@ async def test_keepalive_lease_with_custom_publisher(service_env):
     assert cmd.type == "lease_renew"
     assert cmd.lease_id == lease.lease_id
     assert cmd.ttl_sec == 45
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("step", [None, 0, 2])
+async def test_quality_wire_size_and_optional_raster(monkeypatch, step):
+    from core.config import settings
+    from core.remote_input.publisher import send_ctl_command
+    from core.remote_input.runtime_quality import QualitySet
+
+    cmd = QualitySet(
+        sn="test",
+        lease_id=uuid4(),
+        command_id=uuid4(),
+        stream_instance_id=uuid4(),
+        generation=1,
+        target_bitrate_kbps=400,
+        raster_step=step,
+        issued_at_ms=1,
+        expires_at_ms=2001,
+    )
+    send = AsyncMock()
+    monkeypatch.setattr("core.remote_input.publisher.topic_publisher.publish", send)
+    await send_ctl_command("test", cmd, 2000)
+    payload = send.call_args.kwargs["message"]
+    assert json.loads(payload) == cmd.model_dump(mode="json", exclude_none=True)
+    monkeypatch.setattr(
+        settings.remote_input, "max_command_payload_bytes", len(payload) - 1
+    )
+    with pytest.raises(ValueError, match="exceeds limit"):
+        await send_ctl_command("test", cmd, 2000)
+    send.assert_awaited_once()

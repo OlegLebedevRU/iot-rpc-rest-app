@@ -45,6 +45,7 @@ async def test_addressed_ack_and_nack(router):
         with pytest.raises(RuntimeError, match="Duplicate"):
             await two.register(a, lease, SN, "inventory_get")
         assert a not in two._pending
+        assert two._by_lease == {lease: {b}}
         ack = CtlAck(command_id=a, sn=SN, result="inventory", terminal_time_ms=12)
         assert not await router.reply(ack.model_copy(update={"sn": "other"}))
         assert not await router.reply(ack.model_copy(update={"lease_id": uuid4()}))
@@ -105,6 +106,7 @@ async def test_timeout_cancel_and_duplicate_do_not_retain_waiters():
     g.cancel()
     await asyncio.sleep(0)
     assert not owner._pending
+    assert not owner._by_lease
 
 
 async def test_owner_rechecks_sn_and_lease_when_route_is_local():
@@ -117,3 +119,25 @@ async def test_owner_rechecks_sn_and_lease_when_route_is_local():
     assert await owner.reply(CtlAck(command_id=command, sn=SN, lease_id=lease))
     assert not await owner.reply(CtlAck(command_id=command, sn=SN, lease_id=lease))
     assert f.done()
+
+
+async def test_limit_and_revocation_only_touch_one_lease(monkeypatch):
+    from core.config import settings
+
+    monkeypatch.setattr(settings.remote_input, "pending_max_per_lease", 1)
+    owner = PendingCommandRegistry()
+    a, b = uuid4(), uuid4()
+    f = await owner.register(uuid4(), a, SN, "key_event")
+    other = await owner.register(uuid4(), b, SN, "mouse_click")
+    with pytest.raises(RuntimeError, match="per lease"):
+        await owner.register(uuid4(), a, SN, "key_event")
+    assert await owner.cancel_for_lease(a) == 1
+    assert (await f).result == "unconfirmed"
+    assert not other.done()
+    again = await owner.register(uuid4(), a, SN, "mouse_click")
+    await asyncio.sleep(0)
+    assert set(owner._by_lease) == {a, b}
+    other.cancel()
+    again.cancel()
+    await asyncio.sleep(0)
+    assert not owner._by_lease and not owner._pending

@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -1041,19 +1040,44 @@ class RemoteInputService:
                     detail="action_blocked_policy",
                 )
 
-    def _validate_input_command(
+    async def _admit_input(
         self,
-        lease: Lease,
+        bucket: Literal["pointer_move", "mouse_click", "key_event", "shortcut_action"],
+        lease_id: UUID,
         org_id: int,
         caller_user_id: str | None,
         caller_session_id: str | None,
-        desktop_id: str | None = None,
-        source_id: str | None = None,
-        stream_instance_id: UUID | None = None,
-        is_superuser: bool = False,
-    ) -> None:
-        if not lease.is_active():
-            raise HTTPException(status_code=409, detail="lease inactive")
+        desktop_id: str | None,
+        source_id: str | None,
+        stream_instance_id: UUID | None,
+        is_superuser: bool,
+        socket_lease: Lease | None,
+        *,
+        capability: str | None = None,
+        shortcut: str | None = None,
+    ) -> Lease:
+        rate = (
+            settings.remote_input.move_rate_per_sec
+            if bucket in ("pointer_move", "key_event")
+            else settings.remote_input.click_rate_per_sec
+        )
+        # Complete desktop sockets can verify ownership and charge the bucket
+        # atomically. Legacy clients without a stream still need a fresh lease.
+        binding = None
+        if (
+            socket_lease
+            and isinstance(self.leases, RedisLeaseRegistry)
+            and socket_lease.stream_instance_id
+            and socket_lease.selected_desktop_id
+        ):
+            binding = self.leases.input_binding(socket_lease)
+            if not binding or lease_id != socket_lease.lease_id:
+                raise HTTPException(409, "lease inactive")
+            lease = socket_lease
+        else:
+            lease = await self.leases.get(lease_id)
+            if lease is None or not lease.is_active():
+                raise HTTPException(409, "lease inactive")
 
         if not is_superuser and lease.org_id != org_id:
             raise HTTPException(
@@ -1069,16 +1093,15 @@ class RemoteInputService:
         if lease.scope != "input":
             raise HTTPException(status_code=403, detail="scope_not_allowed")
 
-        if lease.stream_mode is None and lease.scope in ("stream", "input"):
-            lease.stream_mode = "desktop"
-
-        if lease.stream_mode != "desktop":
+        if lease.stream_mode not in (None, "desktop"):
             raise HTTPException(
                 status_code=409, detail="input_not_allowed_in_camera_mode"
             )
 
-        chosen_source = desktop_id or source_id
-        if chosen_source is not None and chosen_source != lease.selected_desktop_id:
+        if any(
+            value is not None and value != lease.selected_desktop_id
+            for value in (desktop_id, source_id)
+        ):
             raise HTTPException(status_code=409, detail="desktop_mismatch")
 
         if (
@@ -1086,6 +1109,25 @@ class RemoteInputService:
             and stream_instance_id != lease.stream_instance_id
         ):
             raise HTTPException(status_code=409, detail="stream_mismatch")
+
+        if capability:
+            await self.check_consumer_compatibility(lease.sn, capability)
+        if binding:
+            # Redis verifies the current expiry, including renewals. Never
+            # copy the stale socket expiry over the shared lease.
+            try:
+                allowed, _ = await self.limiter.consume(
+                    lease_id, bucket, rate, slot=lease.slot, binding=binding
+                )
+            except InactiveBinding as exc:
+                raise HTTPException(409, "lease inactive") from exc
+        else:
+            allowed = await self.limiter.check_rate_limit(lease_id, bucket, rate)
+        if shortcut:
+            self._check_shortcut_policy(lease, shortcut)
+        if not allowed:
+            raise HTTPException(429, "rate limited")
+        return lease
 
     async def pointer_move(
         self,
@@ -1099,60 +1141,20 @@ class RemoteInputService:
         caller_user_id: str | None = None,
         caller_session_id: str | None = None,
         is_superuser: bool = False,
-        skip_rate_limit: bool = False,
         socket_lease: Lease | None = None,
     ) -> dict[str, bool]:
-        if (
-            socket_lease
-            and isinstance(self.leases, RedisLeaseRegistry)
-            and socket_lease.stream_instance_id
-            and socket_lease.selected_desktop_id
-        ):
-            lease = socket_lease
-            binding = self.leases.input_binding(lease)
-            if not binding or lease_id != lease.lease_id:
-                raise HTTPException(409, "lease inactive")
-            try:
-                allowed, expiry = await self.limiter.consume(
-                    lease_id,
-                    "pointer_move",
-                    settings.remote_input.move_rate_per_sec,
-                    slot=lease.slot,
-                    binding=binding,
-                )
-            except InactiveBinding as exc:
-                raise HTTPException(409, "lease inactive") from exc
-            if not allowed:
-                raise HTTPException(429, "rate limited")
-            if expiry is None:
-                raise HTTPException(409, "lease inactive")
-            lease = replace(lease, expires_at=expiry)
-            skip_rate_limit = True
-        else:
-            lease = await self.leases.get(lease_id)
-        if lease is None:
-            raise HTTPException(status_code=409, detail="lease inactive")
-
-        self._validate_input_command(
-            lease,
+        lease = await self._admit_input(
+            "pointer_move",
+            lease_id,
             org_id,
             caller_user_id,
             caller_session_id,
-            desktop_id=desktop_id,
-            source_id=source_id,
-            stream_instance_id=stream_instance_id,
-            is_superuser=is_superuser,
+            desktop_id,
+            source_id,
+            stream_instance_id,
+            is_superuser,
+            socket_lease,
         )
-
-        if not skip_rate_limit:
-            allowed = await self.limiter.check_rate_limit(
-                lease_id,
-                "pointer_move",
-                settings.remote_input.move_rate_per_sec,
-            )
-            if not allowed:
-                raise HTTPException(status_code=429, detail="rate limited")
-
         now_ms = int(time.time() * 1000)
         command_id = uuid4()
         cmd = PointerMoveCommand(
@@ -1187,28 +1189,21 @@ class RemoteInputService:
         caller_user_id: str | None = None,
         caller_session_id: str | None = None,
         is_superuser: bool = False,
+        socket_lease: Lease | None = None,
     ) -> dict[str, bool]:
-        lease = await self.leases.get(lease_id)
-        if lease is None:
-            raise HTTPException(status_code=409, detail="lease inactive")
-        self._validate_input_command(
-            lease,
+        lease = await self._admit_input(
+            "mouse_click",
+            lease_id,
             org_id,
             caller_user_id,
             caller_session_id,
-            desktop_id=desktop_id,
-            source_id=source_id,
-            stream_instance_id=stream_instance_id,
-            is_superuser=is_superuser,
+            desktop_id,
+            source_id,
+            stream_instance_id,
+            is_superuser,
+            socket_lease,
+            capability=action,
         )
-        await self.check_consumer_compatibility(lease.sn, action)
-        allowed = await self.limiter.check_rate_limit(
-            lease_id,
-            "mouse_click",
-            settings.remote_input.click_rate_per_sec,
-        )
-        if not allowed:
-            raise HTTPException(status_code=429, detail="rate limited")
         now_ms = int(time.time() * 1000)
         common: dict[str, Any] = {
             "command_id": uuid4(),
@@ -1247,36 +1242,22 @@ class RemoteInputService:
         caller_user_id: str | None = None,
         caller_session_id: str | None = None,
         is_superuser: bool = False,
-        skip_rate_limit: bool = False,
+        socket_lease: Lease | None = None,
         published: asyncio.Event | None = None,
     ) -> ClickResult:
-        lease = await self.leases.get(lease_id)
-        if lease is None:
-            raise HTTPException(status_code=409, detail="lease inactive")
-
-        self._validate_input_command(
-            lease,
+        lease = await self._admit_input(
+            "mouse_click",
+            lease_id,
             org_id,
             caller_user_id,
             caller_session_id,
-            desktop_id=desktop_id,
-            source_id=source_id,
-            stream_instance_id=stream_instance_id,
-            is_superuser=is_superuser,
+            desktop_id,
+            source_id,
+            stream_instance_id,
+            is_superuser,
+            socket_lease,
+            capability="right_click" if button == "right" else None,
         )
-
-        if button == "right":
-            await self.check_consumer_compatibility(lease.sn, "right_click")
-
-        if not skip_rate_limit:
-            allowed = await self.limiter.check_rate_limit(
-                lease_id,
-                "mouse_click",
-                settings.remote_input.click_rate_per_sec,
-            )
-            if not allowed:
-                raise HTTPException(status_code=429, detail="rate limited")
-
         command_id = uuid4()
         now_ms = int(time.time() * 1000)
         cmd = MouseClickCommand(
@@ -1309,36 +1290,23 @@ class RemoteInputService:
         caller_user_id: str | None = None,
         caller_session_id: str | None = None,
         is_superuser: bool = False,
-        skip_rate_limit: bool = False,
+        socket_lease: Lease | None = None,
         published: asyncio.Event | None = None,
     ) -> ShortcutResult:
-        lease = await self.leases.get(lease_id)
-        if lease is None:
-            raise HTTPException(status_code=409, detail="lease inactive")
-
-        self._validate_input_command(
-            lease,
+        lease = await self._admit_input(
+            "shortcut_action",
+            lease_id,
             org_id,
             caller_user_id,
             caller_session_id,
-            desktop_id=desktop_id,
-            source_id=source_id,
-            stream_instance_id=stream_instance_id,
-            is_superuser=is_superuser,
+            desktop_id,
+            source_id,
+            stream_instance_id,
+            is_superuser,
+            socket_lease,
+            capability="shortcut_action",
+            shortcut=action,
         )
-
-        await self.check_consumer_compatibility(lease.sn, "shortcut_action")
-        self._check_shortcut_policy(lease, action)
-
-        if not skip_rate_limit:
-            allowed = await self.limiter.check_rate_limit(
-                lease_id,
-                "shortcut_action",
-                settings.remote_input.click_rate_per_sec,
-            )
-            if not allowed:
-                raise HTTPException(status_code=429, detail="rate limited")
-
         command_id = uuid4()
         now_ms = int(time.time() * 1000)
         cmd = ShortcutActionCommand(
@@ -1371,7 +1339,7 @@ class RemoteInputService:
         caller_user_id: str | None = None,
         caller_session_id: str | None = None,
         is_superuser: bool = False,
-        skip_rate_limit: bool = False,
+        socket_lease: Lease | None = None,
         published: asyncio.Event | None = None,
     ) -> KeyResult:
         if vk not in ALLOWED_VK_CODES:
@@ -1380,33 +1348,19 @@ class RemoteInputService:
         if text is not None and len(text) > 32:
             raise HTTPException(status_code=400, detail="text_too_long")
 
-        lease = await self.leases.get(lease_id)
-        if lease is None:
-            raise HTTPException(status_code=409, detail="lease inactive")
-
-        self._validate_input_command(
-            lease,
+        lease = await self._admit_input(
+            "key_event",
+            lease_id,
             org_id,
             caller_user_id,
             caller_session_id,
-            desktop_id=desktop_id,
-            source_id=source_id,
-            stream_instance_id=stream_instance_id,
-            is_superuser=is_superuser,
+            desktop_id,
+            source_id,
+            stream_instance_id,
+            is_superuser,
+            socket_lease,
+            shortcut="f12" if vk == 0x7B else None,
         )
-
-        if vk == 0x7B:  # VK_F12
-            self._check_shortcut_policy(lease, "f12")
-
-        if not skip_rate_limit:
-            allowed = await self.limiter.check_rate_limit(
-                lease_id,
-                "key_event",
-                settings.remote_input.move_rate_per_sec,
-            )
-            if not allowed:
-                raise HTTPException(status_code=429, detail="rate limited")
-
         command_id = uuid4()
         now_ms = int(time.time() * 1000)
         cmd = KeyEventCommand(
