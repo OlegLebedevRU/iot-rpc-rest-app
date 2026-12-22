@@ -153,6 +153,7 @@ async def test_console_issue_commits_one_checked_statement_before_notification(
 
     from core.schemas.device_tasks import TaskCreate
     from core.services.device_tasks import DeviceTasksService
+    from sqlalchemy.dialects.postgresql import asyncpg
     from sqlalchemy.ext.asyncio import AsyncSession
 
     db = MagicMock(spec=AsyncSession)
@@ -176,6 +177,11 @@ async def test_console_issue_commits_one_checked_statement_before_notification(
     service = DeviceTasksService(db, 3)
     await service.create_console("pc", task, 20)
     db.execute.assert_awaited_once()
+    # Python-side column defaults can bind NULL inside a data-modifying CTE.
+    compiled = db.execute.await_args.args[0].compile(dialect=asyncpg.dialect())
+    assert "created_at, is_deleted)" in str(compiled)
+    assert "false AS" in str(compiled)
+    assert all(value is not None for value in compiled.params.values())
     sent.assert_awaited_once()
     assert 0 < sent.await_args.kwargs["expiration"] <= 20
     db.execute.return_value.one_or_none.return_value = None

@@ -17,6 +17,7 @@ from sqlalchemy import (
     case,
     desc,
     exists,
+    false,
     func,
     literal,
     or_,
@@ -221,6 +222,7 @@ class TasksRepository:
                 literal(task.method_code),
                 literal(task.ext_task_id),
                 func.current_timestamp(),
+                false(),
             )
             .select_from(Device)
             .join(Device.org_bind)
@@ -242,8 +244,10 @@ class TasksRepository:
                     "method_code",
                     "ext_task_id",
                     "created_at",
+                    "is_deleted",
                 ],
                 owner,
+                include_defaults=False,
             )
             .returning(DevTask.id, DevTask.created_at)
             .cte("created")
