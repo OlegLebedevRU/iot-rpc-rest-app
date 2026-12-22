@@ -42,7 +42,7 @@
 ### Принципы изоляции:
 1. **Никакого смешивания с RPC**: Remote Input и Stream Control **не** используют очереди и топики `tsk`, `req`, `rsp`, `res`, `cmt`, `rac`.
 2. **Никакого сохранения в БД**: События движения мыши, кликов, ввода клавиш, стриминга и присутствия **не** сохраняются в PostgreSQL и **не** генерируют записи `DeviceEvent` или `DeviceTask`.
-3. **Единая монопольная аренда (Unified Lease)**: В один момент времени с терминалом может работать ровно один контекст: либо Console (диагностика), либо Stream/Input (удалённое управление), либо View (видеонаблюдение).
+3. **Аренды терминала**. Консоль и экран могут работать параллельно у одного пользователя в одной сессии портала. Файловый менеджер требует монопольной аренды.
 4. **Безопасная адресация источников**: Сервер оперирует исключительно логическими идентификаторами `source_id` (`disp:...` или `cam:...`), профилями `profile` и серверным `stream_instance_id` (UUID4). Аргументы командной строки FFmpeg, прямые пути и системные параметры с сервера на терминал не передаются.
 
 ---
@@ -68,7 +68,7 @@
 ## 3. Единая модель аренды (Unified Exclusive Lease Model)
 
 ### 3.1. Области действия (Scope)
-- `console`: Диагностическая сессия консоли (`/api/internal/v1/diagnostics/ws/devices/{sn}`). Доступна **только** роли `superuser`. Взаимно исключает `stream`, `input` и `view`.
+- `console` открывается с явным lease_id через портал для ролей 1, 3 и 5 после проверки организации. Допустима параллельная аренда stream/input того же владельца и сессии. [Условия и доставка](remote-diagnostics-protocol.md).
 - `view`: Только просмотр активной видеотрансляции (для роли `viewer` с правом «Видеонаблюдение»). Выдаётся **только**, если `presence.stream.state == "running"`, иначе `409 stream_not_running`. Ввод команд мыши/клавиатуры заблокирован.
 - `stream`: Управление видеотрансляцией (`stream/start`, `stream/stop`), получение инвентаря. Ввод заблокирован.
 - `input`: Полный доступ к видеотрансляции и интерактивному вводу (`pointer_move`, `mouse_click`, `mouse_drag`, `mouse_wheel`, `key_event`). По умолчанию при `POST /devices/{sn}/lease` без указания scope для обратной совместимости.
@@ -98,12 +98,18 @@
 stateDiagram-v2
     [*] --> Idle: Терминал свободен
     
-    Idle --> ConsoleLease: acquire(scope=console, superuser)
+    Idle --> ConsoleLease: acquire(scope=console, role 1/3/5)
     Idle --> StreamLease: acquire(scope=stream)
     Idle --> InputLease: acquire(scope=input)
     Idle --> ViewLease: acquire(scope=view, stream.running==True)
     
     ConsoleLease --> Idle: release / WS disconnect grace / TTL
+    ConsoleLease --> Parallel: acquire stream or input by same owner
+    StreamLease --> Parallel: acquire console by same owner
+    InputLease --> Parallel: acquire console by same owner
+    Parallel --> ConsoleLease: release screen
+    Parallel --> StreamLease: release console while streaming
+    Parallel --> InputLease: release console while controlling
     StreamLease --> Idle: release / cleanup / stream_stop
     InputLease --> Idle: release / cleanup / stream_stop
     ViewLease --> Idle: release / stream stopped / TTL
@@ -384,7 +390,7 @@ stateDiagram-v2
 |---|---|---|
 | `GET` | `/devices/{sn}/status` | Получить статус терминала, инвентарь, состояние потока и аренды |
 | `POST`| `/devices/{sn}/lease` | Захват аренды (`scope`, `ttl_sec`) |
-| `POST`| `/lease/{lease_id}/scope` | Смена scope владельцем (`console`, `view`, `stream`, `input`) |
+| `POST`| `/lease/{lease_id}/scope` | Смена scope владельцем для видео. Консоль запрашивается отдельно. |
 | `POST`| `/lease/{lease_id}/keepalive` | Продление аренды (`wait_ack=0\|1`) |
 | `DELETE`| `/lease/{lease_id}` | Освобождение аренды |
 | `DELETE`| `/leases/by-owner` | Массовое освобождение аренд пользователя при логауте (`user_id`, `session_id`) |
@@ -423,4 +429,4 @@ stateDiagram-v2
 | Старый `l4desk.exe` (без новых полей) | Публикует legacy `presence` (без `inventory`/`stream`) и базовый `ack` (`result: injected`). Сервер валидирует их без ошибок. | ✅ 100% |
 | Старый `MenuBuilder` (без `scope` в `POST lease`) | Поле `scope` по умолчанию принимает значение `"input"`, `stream_mode` инициализируется как `"desktop"`. Существующее дистанционное управление работает без сбоев. | ✅ 100% |
 | Существующие URL `/pointer-move` и `/mouse-click` | Сохранены как алиасы на `/pointer/move` и `/mouse/click`. | ✅ 100% |
-| Диагностика (Console) без указания `lease_id` | При `settings.diagnostics.implicit_console_lease = true` автоматически неявно захватывает console lease для superuser и сообщает `lease_id` первым WS-сообщением. | ✅ 100% |
+| Диагностика (Console) без указания `lease_id` | WS отклоняется с 4409 lease_required для всех ролей. | Проверяется в test_diagnostics_ws_auth.py |

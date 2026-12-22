@@ -23,7 +23,7 @@ from sqlalchemy import (
     select,
     update,
 )
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio.session import AsyncSession
@@ -202,6 +202,78 @@ class TasksRepository:
         ):
             raise HTTPException(409, "camera_operation_conflict")
         return operation, float(existing.created_at)
+
+    @staticmethod
+    def console_insert(task: TaskCreate, sn: str, org_id: int, ttl_sec: int):
+        """One checked statement. Both child rows depend on the inserted parent."""
+        if (
+            org_id <= 0
+            or not sn
+            or task.method_code not in (7000, 7001, 7002)
+            or not 1 <= ttl_sec <= task.ttl * 60
+        ):
+            raise ValueError("invalid console task")
+        owner = (
+            select(
+                literal(uuid.uuid4()),
+                Device.device_id,
+                DeviceOrgBind.org_id,
+                literal(task.method_code),
+                literal(task.ext_task_id),
+                func.current_timestamp(),
+            )
+            .select_from(Device)
+            .join(Device.org_bind)
+            .where(
+                Device.device_id == task.device_id,
+                Device.sn == sn,
+                DeviceOrgBind.org_id == org_id,
+                Device.is_deleted.is_(False),
+            )
+            .with_for_update(of=DeviceOrgBind)
+        )
+        created = (
+            insert(DevTask)
+            .from_select(
+                [
+                    "id",
+                    "device_id",
+                    "org_id",
+                    "method_code",
+                    "ext_task_id",
+                    "created_at",
+                ],
+                owner,
+            )
+            .returning(DevTask.id, DevTask.created_at)
+            .cte("created")
+        )
+        payload = (
+            insert(DevTaskPayload)
+            .from_select(
+                ["task_id", "payload"],
+                select(created.c.id, literal(task.payload, type_=JSONB)),
+            )
+            .cte("body")
+        )
+        status = (
+            insert(DevTaskStatus)
+            .from_select(
+                ["task_id", "status", "ttl", "initial_ttl", "priority", "expires_at"],
+                select(
+                    created.c.id,
+                    literal(int(TaskStatus.READY)),
+                    literal(task.ttl),
+                    literal(task.ttl),
+                    literal(task.priority),
+                    func.statement_timestamp() + timedelta(seconds=ttl_sec),
+                ),
+            )
+            .cte("ready")
+        )
+        return select(
+            created.c.id, func.extract("epoch", created.c.created_at).cast(Integer)
+        ).add_cte(payload, status)
 
     @classmethod
     async def create_task(
@@ -592,6 +664,11 @@ class TasksRepository:
                     DevTaskStatus.status < TaskStatus.DONE,
                     DevTaskStatus.expires_at > func.clock_timestamp(),
                 ).values(status=TaskStatus.LOCK, locked_at=func.clock_timestamp())
+            case TaskStatus.EXPIRED:
+                # A late RES may have won the race since the request was read.
+                stmt = stmt.where(DevTaskStatus.status < TaskStatus.DONE).values(
+                    status=status, ttl=0, expires_at=func.clock_timestamp()
+                )
             case TaskStatus.DONE:
                 stmt = stmt.where(DevTaskStatus.status < TaskStatus.DONE).values(
                     status=status

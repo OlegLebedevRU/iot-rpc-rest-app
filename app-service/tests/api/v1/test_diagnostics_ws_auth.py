@@ -87,7 +87,9 @@ async def test_is_websocket_device_allowed_checks_sn_and_org(monkeypatch) -> Non
         return 123
 
     monkeypatch.setattr(diagnostics_api.DeviceRepo, "get_device_id", fake_get_device_id)
-    session = cast(AsyncSession, object())
+    from unittest.mock import MagicMock
+
+    session = MagicMock(spec=AsyncSession)
 
     assert (
         await diagnostics_api._is_websocket_device_allowed(
@@ -96,6 +98,7 @@ async def test_is_websocket_device_allowed_checks_sn_and_org(monkeypatch) -> Non
         is True
     )
     assert calls == [(session, "SN001", 7)]
+    session.begin.return_value.__aexit__.assert_awaited_once()
 
 
 @pytest.mark.asyncio

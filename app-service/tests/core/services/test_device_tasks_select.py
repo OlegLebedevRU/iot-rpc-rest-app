@@ -2,14 +2,12 @@ import json
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
-from uuid import uuid4
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
-
-
-from core.models.common import TaskStatus
 from core.crud.dev_tasks_repo import StoredTaskResult, TasksRepository
+from core.models.common import TaskStatus
 from core.services import device_tasks as device_tasks_module
 from core.services.device_tasks import DeviceTasksService
 from core.topologys.fs_depends import corr_id_getter_dep
@@ -325,7 +323,7 @@ async def test_corr_id_getter_uses_body_fallback_before_msg_correlation_id():
     body_corr_id = uuid4()
     msg = SimpleNamespace(
         headers={},
-        body=f'{{"correlationData":"{body_corr_id}"}}'.encode("utf-8"),
+        body=f'{{"correlationData":"{body_corr_id}"}}'.encode(),
         correlation_id=str(uuid4()),
         raw_message=SimpleNamespace(headers={}, correlation_id=None),
     )
@@ -410,3 +408,42 @@ async def test_polling_query_prefers_high_priority_then_smallest_positive_ttl():
     assert "priority DESC" in compiled
     assert "ceil(" in compiled
     assert "created_at ASC" in compiled
+
+
+@pytest.mark.asyncio
+async def test_stale_interactive_exec_returns_nop_and_does_not_block_polling(
+    monkeypatch,
+):
+    session = object()
+    service = DeviceTasksService(session, 0)
+    task_id = uuid4()
+    task = build_task_data(task_id)
+    task.update(
+        ext_task_id="diag:00000000:7001",
+        method_code=7001,
+        payload={"dt": [{"session_id": str(uuid4())}]},
+    )
+    status = AsyncMock(return_value=True)
+    response = AsyncMock()
+    monkeypatch.setattr(
+        device_tasks_module.TasksRepository,
+        "select_next_task_by_sn",
+        AsyncMock(return_value=task),
+    )
+    monkeypatch.setattr(
+        device_tasks_module.TasksRepository, "task_status_update", status
+    )
+    monkeypatch.setattr(device_tasks_module, "send_rsp", response)
+    await service.select(
+        "SN_TEST",
+        device_tasks_module.settings.task_proc_cfg.zero_corr_id,
+        SimpleNamespace(headers={"rpc_methods": "7001,7002"}),
+    )
+    assert [item.args[2] for item in status.await_args_list] == [
+        TaskStatus.LOCK,
+        TaskStatus.EXPIRED,
+    ]
+    assert (
+        response.await_args.args[1]
+        == device_tasks_module.settings.task_proc_cfg.nop_resp
+    )

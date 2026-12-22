@@ -80,11 +80,11 @@ MenuBuilder выдаёт доступ ролям 1, 3 и 5 после прове
 | `exec` | Создать session и RPC7001 |
 | `cancel` | RPC7002 для session |
 
-Ответы backend: output/status/error; при implicit acquire — lease с её UUID. Lease errors закрывают WS с 4409. Неподходящие org/device/role отклоняются до работы с сессией.
+WS возвращает output, status и error. Для подключения требуется явная аренда. Lease errors закрывают WS с 4409. Неподходящие org/device/role отклоняются до работы с сессией.
 
 ## ⏱️ Срок, остановка и доставка вывода
 
-Console использует общую монопольную lease с stream/input/view/files. [Ownership и сроки](remote-input-protocol.md) · [Files lease](file-manager-v2.md).
+Консоль имеет свой слот. Владелец с той же сессией портала может одновременно держать stream или input. Отдельный view и files несовместимы с консолью. [Ownership и сроки](remote-input-protocol.md) · [Files lease](file-manager-v2.md).
 
 После Cancel forwarder сохраняется до terminal EOF либо исходного срока session. WS отправка ограничена пятью секундами или оставшимся временем. При disconnect backend отмечает lease disconnected, отменяет локальные forwarders и закрывает диагностические сессии; grace и cleanup применяются по модели lease.
 
@@ -92,5 +92,28 @@ Registry использует Redis-backed metadata и локальные оче
 
 RPC-логи и история рекурсивно маскируют секретные поля, включая чувствительные command lines; delivery payload остаётся исходным.
 
-**Реализация:** [WS](../app-service/api/internal_v1/diagnostics.py) · [схемы](../app-service/core/diagnostics/schemas.py) · [service](../app-service/core/diagnostics/service.py) · [registry](../app-service/core/diagnostics/sessions.py). Сверено с master на 09.10.2026.
+**Реализация:** [WS](../app-service/api/internal_v1/diagnostics.py) · [схемы](../app-service/core/diagnostics/schemas.py) · [service](../app-service/core/diagnostics/service.py) · [registry](../app-service/core/diagnostics/sessions.py).
 
+
+## Отправка и повторная выдача RPC консоли
+
+При допуске к WS проверяется принадлежность SN. Транзакция чтения сразу заканчивается.
+Каждая команда открывает короткую транзакцию. Один запрос PostgreSQL повторно
+проверяет SN, device_id, действующую организацию и признак удаления, блокирует
+привязку и создаёт задачу, тело и статус через INSERT RETURNING. Уведомление
+tsk публикуется после commit. Срок в заголовке по-прежнему в минутах, но сервер
+ограничивает время выдачи секундами команды.
+
+Перед RSP для 7001 и запуска журнала 7000 с префиксом diag: проверяются
+актуальная аренда и открытый маршрут этой команды. Правило одинаково для
+адресного запроса и выборки из очереди. Закрытая команда даёт NOP и переходит
+в EXPIRED только при незавершённом статусе. Допускаются повторные запросы
+живой команды. Агент по-прежнему обязан исключать повторное выполнение.
+Отмена 7002 и остановка журнала разрешены при закрытии.
+
+Redis атомарно сверяет владельца и пересылает out. При отмене маршрут
+перестаёт выдавать команду и продолжает принимать завершающий вывод.
+После EOF сохраняется отметка о закрытии с прежним TTL. При переполнении
+очереди отбрасывается накопленный вывод, браузер получает output_overflow,
+сервер инициирует остановку. При обрыве связи доставка отмены не гарантируется,
+поэтому ограничение времени в агенте остаётся обязательным.

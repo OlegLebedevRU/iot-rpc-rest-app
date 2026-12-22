@@ -20,7 +20,6 @@ from core.diagnostics.service import DeviceTaskDiagnosticTaskSender, DiagnosticS
 from core.diagnostics.sessions import (
     ConsoleInbox,
     DiagnosticSession,
-    DiagnosticsSessionRegistry,
 )
 from core.logging_config import setup_module_logger
 from core.remote_input.leases import lease_registry
@@ -57,7 +56,10 @@ async def _is_websocket_device_allowed(
     sn: str,
     org_id: int,
 ) -> bool:
-    device_id = await DeviceRepo.get_device_id(session=session, sn=sn, org_id=org_id)
+    async with session.begin():
+        device_id = await DeviceRepo.get_device_id(
+            session=session, sn=sn, org_id=org_id
+        )
     return device_id is not None
 
 
@@ -65,39 +67,48 @@ async def _forward_session_queue(
     websocket: WebSocket,
     session: DiagnosticSession,
     forwarders: dict[UUID, asyncio.Task] | None = None,
-    inbox: DiagnosticsSessionRegistry | None = None,
+    service: DiagnosticService | None = None,
 ) -> None:
+    reason = "session_expired"
+    sid = UUID(str(session.session_id))
     try:
         while True:
             remaining = (session.expires_at - datetime.now(UTC)).total_seconds()
-            if remaining <= 0:
-                await _send_error(
-                    websocket, "session_expired", UUID(str(session.session_id))
-                )
-                break
             try:
+                if remaining <= 0:
+                    raise TimeoutError
                 message = await asyncio.wait_for(session.queue.get(), timeout=remaining)
             except TimeoutError:
-                await _send_error(
-                    websocket, "session_expired", UUID(str(session.session_id))
-                )
+                await _send_error(websocket, "session_expired", sid)
                 break
             try:
                 await asyncio.wait_for(
-                    websocket.send_json(message.model_dump(mode="json")),
+                    websocket.send_text(message.model_dump_json()),
                     timeout=min(5.0, remaining),
                 )
-                if getattr(message, "eof", False) or isinstance(
-                    message, BackendErrorMessage
-                ):
+                if getattr(message, "eof", False):
+                    reason = ""
+                    break
+                if isinstance(message, BackendErrorMessage):
+                    reason = "output_overflow"
                     break
             finally:
                 session.queue.task_done()
+    except asyncio.CancelledError:
+        # The socket owner sends the final cancellation on disconnect.
+        raise
+    except TimeoutError, WebSocketDisconnect, OSError, RuntimeError:
+        reason = "output_unavailable"
+    try:
+        if service is not None and reason:
+            await service.close_session(session.sn, sid, reason)
+    except Exception:
+        log.exception("Failed to stop interrupted diagnostics")
     finally:
-        if inbox is not None:
-            await inbox.remove(session.sn, session.session_id)
         if forwarders is not None:
-            forwarders.pop(UUID(str(session.session_id)), None)
+            forwarders.pop(sid, None)
+        if service is not None:
+            await service.registry.remove(session.sn, sid)
 
 
 async def _send_error(
@@ -105,9 +116,12 @@ async def _send_error(
     error: str,
     session_id: UUID | None = None,
 ) -> None:
-    await websocket.send_json(
-        BackendErrorMessage(session_id=session_id, error=error).model_dump(mode="json")
-    )
+    async with asyncio.timeout(5):
+        await websocket.send_json(
+            BackendErrorMessage(session_id=session_id, error=error).model_dump(
+                mode="json"
+            )
+        )
 
 
 @router.websocket("/ws/devices/{sn}")
@@ -186,7 +200,13 @@ async def diagnostics_ws(websocket: WebSocket, sn: str, session: Session_dep) ->
             await websocket.accept()
             serving = asyncio.create_task(
                 _serve_console(
-                    websocket, sn, org_id, session, lease_id, grant_expiry, inbox
+                    websocket,
+                    sn,
+                    org_id,
+                    lease_id,
+                    grant_expiry,
+                    inbox,
+                    lease.device_id,
                 )
             )
             revoked_task = asyncio.create_task(revoked.get())
@@ -206,20 +226,20 @@ async def _serve_console(
     websocket: WebSocket,
     sn: str,
     org_id: int,
-    session: AsyncSession,
     lease_id: UUID,
     grant_expiry: int,
     inbox: ConsoleInbox,
+    device_id: int,
 ) -> None:
     service = DiagnosticService(
         inbox,
-        DeviceTaskDiagnosticTaskSender(session=session, org_id=org_id),
+        DeviceTaskDiagnosticTaskSender(org_id, device_id),
     )
     forwarders: dict[UUID, asyncio.Task] = {}
 
-    async def register_forwarder(diag_sess: DiagnosticSession) -> None:
+    def register_forwarder(diag_sess: DiagnosticSession) -> None:
         forwarders[UUID(str(diag_sess.session_id))] = asyncio.create_task(
-            _forward_session_queue(websocket, diag_sess, forwarders, inbox)
+            _forward_session_queue(websocket, diag_sess, forwarders, service)
         )
 
     try:
@@ -250,19 +270,21 @@ async def _serve_console(
             try:
                 if message.type is BrowserMessageType.START_LOG:
                     diag_sess = await service.start_log(sn, message)  # type: ignore[arg-type]
-                    await register_forwarder(diag_sess)
+                    register_forwarder(diag_sess)
                 elif message.type is BrowserMessageType.STOP_LOG:
                     stop_message = message
                     assert isinstance(stop_message, StopLogMessage)
-                    await service.stop_log(sn, stop_message)
+                    if not await service.stop_log(sn, stop_message):
+                        continue
                     task = forwarders.pop(UUID(str(stop_message.session_id)), None)
                     if task is not None:
                         task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
                 elif message.type is BrowserMessageType.EXEC:
                     exec_message = message
                     assert isinstance(exec_message, ExecDiagnosticMessage)
                     diag_sess = await service.exec(sn, exec_message)
-                    await register_forwarder(diag_sess)
+                    register_forwarder(diag_sess)
                 elif message.type is BrowserMessageType.CANCEL:
                     cancel_message = message
                     assert isinstance(cancel_message, CancelDiagnosticMessage)

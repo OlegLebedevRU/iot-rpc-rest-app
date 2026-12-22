@@ -4,9 +4,6 @@ from math import ceil
 from typing import Protocol
 from uuid import UUID, uuid4
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from core.crud.device_repo import DeviceRepo
 from core.diagnostics.commands import is_known_command
 from core.diagnostics.schemas import (
     BackendErrorMessage,
@@ -23,6 +20,7 @@ from core.diagnostics.schemas import (
     build_stop_log_task,
 )
 from core.diagnostics.sessions import DiagnosticSession, DiagnosticsSessionRegistry
+from core.models import db_helper
 from core.schemas.device_tasks import TaskCreate
 from core.services.device_tasks import DeviceTasksService
 
@@ -37,37 +35,25 @@ class NoopDiagnosticTaskSender:
 
 
 class DeviceTaskDiagnosticTaskSender:
-    def __init__(self, session: AsyncSession, org_id: int) -> None:
-        self.session = session
+    def __init__(self, org_id: int, device_id: int) -> None:
         self.org_id = org_id
-
-    @staticmethod
-    def _ext_task_id(task: DiagnosticRpcTask) -> str:
-        session_id = task.payload.dt[0].session_id if task.payload.dt else uuid4()
-        # ext_task_id format: diag:{8_hex_chars}:{method_code} (length <= 20 chars)
-        return f"diag:{UUID(str(session_id)).hex[:8]}:{task.method_code}"
-
-    @staticmethod
-    def _ttl_sec(task: DiagnosticRpcTask) -> int:
-        first = task.payload.dt[0] if task.payload.dt else None
-        ttl_sec = getattr(first, "ttl_sec", None)
-        return int(ttl_sec) if ttl_sec is not None else 60
+        self.device_id = device_id
 
     async def send(self, sn: str, task: DiagnosticRpcTask) -> None:
-        device_id = await DeviceRepo.get_device_id(self.session, sn, self.org_id)
-        if device_id is None:
-            raise ValueError(f"device not found for sn={sn} org_id={self.org_id}")
-
-        ttl_minutes = max(1, ceil(self._ttl_sec(task) / 60))
-        task_create = TaskCreate(
-            device_id=device_id,
-            method_code=task.method_code,
-            ext_task_id=self._ext_task_id(task),
+        (item,) = task.payload.dt
+        ttl_sec = int(getattr(item, "ttl_sec", None) or 60)
+        request = TaskCreate(
+            device_id=self.device_id,
             priority=0,
-            ttl=ttl_minutes,
+            method_code=task.method_code,
+            ext_task_id=f"diag:{UUID(str(item.session_id)).hex[:8]}:{task.method_code}",
+            ttl=max(1, ceil(ttl_sec / 60)),
             payload=task.payload.model_dump(mode="json"),
         )
-        await DeviceTasksService(self.session, self.org_id).create(task_create)
+        async with db_helper.session_factory() as session:
+            await DeviceTasksService(session, self.org_id).create_console(
+                sn, request, ttl_sec
+            )
 
 
 class DiagnosticService:
@@ -79,6 +65,19 @@ class DiagnosticService:
         self.registry = registry
         self.task_sender = task_sender or NoopDiagnosticTaskSender()
 
+    async def _dispatch(
+        self, session: DiagnosticSession, task: DiagnosticRpcTask
+    ) -> DiagnosticSession:
+        # Install the output route before publishing. Failed dispatch cannot
+        # leave an unconsumed local queue or enable a subsequent command replay.
+        await self.registry.register(session)
+        try:
+            await self.task_sender.send(session.sn, task)
+        except BaseException:
+            await self.registry.remove(session.sn, session.session_id)
+            raise
+        return session
+
     async def start_log(self, sn: str, message: StartLogMessage) -> DiagnosticSession:
         session = DiagnosticSession(
             sn=sn,
@@ -87,9 +86,8 @@ class DiagnosticService:
             ttl_sec=message.ttl_sec,
             stream=message.stream,
         )
-        await self.registry.register(session)
-        await self.task_sender.send(
-            sn,
+        return await self._dispatch(
+            session,
             build_start_log_task(
                 session_id=UUID(str(session.session_id)),
                 sn=sn,
@@ -99,7 +97,6 @@ class DiagnosticService:
                 max_rate_bps=message.max_rate_bps,
             ),
         )
-        return session
 
     async def stop_log(self, sn: str, message: StopLogMessage) -> bool:
         current = await self.registry.get(sn, message.session_id)
@@ -121,7 +118,9 @@ class DiagnosticService:
         if not is_known_command(message.command_id):
             raise ValueError(f"unknown diagnostic command_id: {message.command_id}")
 
-        session_id = message.session_id or uuid4()
+        session_id = (
+            UUID(str(message.session_id)) if message.session_id is not None else uuid4()
+        )
         session = DiagnosticSession(
             sn=sn,
             session_id=session_id,
@@ -129,9 +128,8 @@ class DiagnosticService:
             ttl_sec=message.ttl_sec,
             command_id=message.command_id,
         )
-        await self.registry.register(session)
-        await self.task_sender.send(
-            sn,
+        return await self._dispatch(
+            session,
             build_exec_task(
                 session_id=UUID(str(session.session_id)),
                 sn=sn,
@@ -143,7 +141,6 @@ class DiagnosticService:
                 max_output_bytes=message.max_output_bytes,
             ),
         )
-        return session
 
     async def cancel(self, sn: str, message: CancelDiagnosticMessage) -> bool:
         current = await self.registry.get(sn, message.session_id)

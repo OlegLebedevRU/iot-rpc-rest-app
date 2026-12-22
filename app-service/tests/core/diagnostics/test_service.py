@@ -3,7 +3,6 @@ from __future__ import annotations
 from uuid import UUID
 
 import pytest
-
 from core.diagnostics.commands import (
     CMD_DIAG_CANCEL,
     CMD_DIAG_EXEC,
@@ -188,26 +187,17 @@ async def test_close_browser_sends_cancel_for_active_exec_session():
 async def test_device_task_sender_creates_existing_rpc_task(monkeypatch):
     created_tasks = []
 
-    async def fake_get_device_id(session, sn="", org_id=0):
-        assert sn == "SN001"
-        assert org_id == 7
-        return 123
-
-    async def fake_create(self, task_create):
+    async def fake_create(self, sn, task_create, ttl_sec):
+        assert self.org_id == 7 and sn == "SN001" and ttl_sec == 120
         created_tasks.append(task_create)
 
     monkeypatch.setattr(
-        "core.diagnostics.service.DeviceRepo.get_device_id",
-        fake_get_device_id,
-    )
-    monkeypatch.setattr(
-        "core.diagnostics.service.DeviceTasksService.create",
-        fake_create,
+        "core.diagnostics.service.DeviceTasksService.create_console", fake_create
     )
 
     service = DiagnosticService(
         DiagnosticsSessionRegistry(),
-        DeviceTaskDiagnosticTaskSender(session=object(), org_id=7),  # type: ignore[arg-type]
+        DeviceTaskDiagnosticTaskSender(org_id=7, device_id=123),  # type: ignore[arg-type]
     )
 
     session = await service.start_log(

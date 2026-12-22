@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from pydantic import ValidationError
@@ -26,10 +25,8 @@ def extract_sn_from_output_routing_key(routing_key: str) -> str | None:
 def decode_output_payload(
     payload: bytes | str | dict[str, Any],
 ) -> DeviceOutputEnvelope:
-    if isinstance(payload, bytes):
-        payload = payload.decode("utf-8")
-    if isinstance(payload, str):
-        payload = json.loads(payload)
+    if isinstance(payload, (bytes, str)):
+        return DeviceOutputEnvelope.model_validate_json(payload)
     return DeviceOutputEnvelope.model_validate(payload)
 
 
@@ -46,8 +43,9 @@ async def handle_device_output_message(
 
     try:
         envelope = decode_output_payload(payload)
-    except (json.JSONDecodeError, UnicodeDecodeError, ValidationError) as exc:
-        log.warning("Drop invalid diagnostics output from sn=%s: %s", sn, exc)
+    except ValidationError:
+        # A validation exception may include the agent's output in input_value.
+        log.warning("Drop invalid diagnostics output from sn=%s", sn)
         return False
 
     delivered = await session_registry.route_output(sn, envelope)

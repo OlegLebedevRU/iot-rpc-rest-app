@@ -31,6 +31,7 @@ class DiagnosticSession:
     stream: str | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     closing: bool = False
+    overflowed: bool = False
     bytes_sent: int = 0
     seen_seqs: set[int] = field(default_factory=set)
 
@@ -96,13 +97,13 @@ class DiagnosticsSessionRegistry:
     def _deliver(self, sn: str, envelope: DeviceOutputEnvelope) -> bool:
         # A closing command can still emit its final EOF.
         session = self._sessions.get(self._key(sn, envelope.session_id))
-        if session is None or session.is_expired():
+        if session is None or session.overflowed or session.is_expired():
             return False
         if envelope.seq in session.seen_seqs:
             return True
         if session.queue.full() or len(session.seen_seqs) >= 65536:
-            self._sessions.pop(self._key(sn, envelope.session_id), None)
-            if session.queue.full():
+            session.overflowed = True
+            while not session.queue.empty():
                 session.queue.get_nowait()
                 session.queue.task_done()
             session.queue.put_nowait(
@@ -131,8 +132,46 @@ class DiagnosticsSessionRegistry:
             return [
                 session
                 for session in self._sessions.values()
-                if not session.closing and not session.is_expired()
+                if not session.closing
+                and not session.overflowed
+                and not session.is_expired()
             ]
+
+
+# Protect the route and PUB/SUB delivery in the same Redis operation. Closing
+# prevents further RPC grants but still permits final output after cancellation.
+_FORWARD = """
+local route = redis.call('GET', KEYS[1])
+if not route then return 0 end
+local name = string.gsub(route, ':closing$', '')
+local owner, channel = string.match(name, '^([^:]+):(app1%.console%.%x+)$')
+if not owner or redis.call('GET', KEYS[2]) ~= owner then return 0 end
+return redis.call('PUBLISH', channel, ARGV[1])
+"""
+_RETIRE = """
+local route = redis.call('GET', KEYS[1])
+if route ~= ARGV[1] and route ~= ARGV[1]..':closing' then return 0 end
+redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
+return 1
+"""
+
+
+def _route(sn: str, session_id: UUID | str) -> str:
+    return f"l4d:diag:{sn}:{session_id}"
+
+
+def _keys(sn: str, session_id: UUID | str) -> list[str]:
+    return [_route(sn, session_id), f"l4d:lease:active:{slot(sn, 'console')}"]
+
+
+async def can_dispatch(sn: str, session_id: str) -> bool:
+    route, active = await redis_helper.get_client().mget(_keys(sn, session_id))
+    return bool(
+        active
+        and isinstance(route, str)
+        and route.startswith(f"{active}:app1.console.")
+        and not route.endswith(":closing")
+    )
 
 
 class ConsoleInbox(DiagnosticsSessionRegistry):
@@ -143,6 +182,8 @@ class ConsoleInbox(DiagnosticsSessionRegistry):
         self.sn = sn
         self.lease_id = str(lease_id)
         self.channel = f"app1.console.{uuid4().hex}"
+        self._retire = redis_helper.get_client().register_script(_RETIRE)
+        self.owner = f"{self.lease_id}:{self.channel}"
 
     async def listen(self) -> asyncio.Task:
         return await relay(redis_helper.get_client(), self.channel, self.receive)
@@ -156,30 +197,47 @@ class ConsoleInbox(DiagnosticsSessionRegistry):
         # Keep the reservation through the terminal deadline, even after EOF.
         # Late output must never reach a reused browser-provided session ID.
         if not await redis_helper.get_client().set(
-            f"l4d:diag:{self.sn}:{session.session_id}",
-            f"{self.lease_id}:{self.channel}",
+            _route(self.sn, session.session_id),
+            self.owner,
             nx=True,
             ex=session.ttl_sec + 5,
         ):
             raise ValueError("console_session_conflict")
         return await super().register(session)
 
+    async def mark_closing(
+        self, sn: str, session_id: UUID | str
+    ) -> DiagnosticSession | None:
+        session = await super().mark_closing(sn, session_id)
+        if session is not None:
+            await self._retire(
+                keys=[_route(sn, session_id)],
+                args=[self.owner, self.owner + ":closing"],
+            )
+        return session
+
+    async def remove(self, sn: str, session_id: UUID | str) -> DiagnosticSession | None:
+        session = await super().remove(sn, session_id)
+        if session is not None:
+            await self._retire(
+                keys=[_route(sn, session_id)], args=[self.owner, "closed"]
+            )
+        return session
+
 
 class OutputRouter(DiagnosticsSessionRegistry):
+    _client = None
+
     async def route_output(self, sn: str, envelope: DeviceOutputEnvelope) -> bool:
         client = redis_helper.get_client()
-        route, active = await client.mget(
-            [
-                f"l4d:diag:{sn}:{envelope.session_id}",
-                f"l4d:lease:active:{slot(sn, 'console')}",
-            ]
+        if self._client is not client:
+            self._forward = client.register_script(_FORWARD)
+            self._client = client
+        return bool(
+            await self._forward(
+                keys=_keys(sn, envelope.session_id), args=[envelope.model_dump_json()]
+            )
         )
-        if not isinstance(route, str) or not active:
-            return False
-        owner, _, channel = route.partition(":")
-        if owner != active or not channel.startswith("app1.console."):
-            return False
-        return bool(await client.publish(channel, envelope.model_dump_json()))
 
 
 registry = OutputRouter()

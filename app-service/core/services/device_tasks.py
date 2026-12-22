@@ -8,25 +8,44 @@ from pydantic import UUID4
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
-from core.rpc_redaction import redact_rpc
 from core.crud.dev_tasks_repo import TasksRepository
-from core.diagnostics.commands import DIAGNOSTICS_MAX_METHOD_CODE
 from core.crud.device_repo import DeviceRepo
-from core.logging_config import setup_module_logger, log_rpc_debug
+from core.diagnostics.commands import DIAGNOSTICS_MAX_METHOD_CODE
+from core.diagnostics.sessions import can_dispatch
+from core.logging_config import log_rpc_debug, setup_module_logger
 from core.models.common import TaskStatus
+from core.rpc_redaction import redact_rpc
 from core.schemas.device_tasks import (
-    TaskCreate,
-    TaskListOut,
-    TaskResponseResult,
-    TaskResponseDeleted,
-    TaskHeader,
     ResultArray,
+    TaskCreate,
+    TaskHeader,
+    TaskListOut,
     TaskResponse,
+    TaskResponseDeleted,
     TaskResponsePayload,
+    TaskResponseResult,
 )
-from core.services.device_task_processing import send_tsk, send_rsp, send_cmt
+from core.services.device_task_processing import send_cmt, send_rsp, send_tsk
 
 log = setup_module_logger(__name__, "srv_dev_tasks.log")
+
+
+async def _console_allowed(sn: str, task: TaskResponsePayload) -> bool:
+    # Old clients retry REQ and also poll. Only a live browser command can
+    # supply an interactive payload. STOP and CANCEL must survive teardown.
+    if task.header.method_code not in (
+        7000,
+        7001,
+    ) or not task.header.ext_task_id.startswith("diag:"):
+        return True
+    items = (task.payload or {}).get("dt")
+    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+        return False
+    item = items[0]
+    if task.header.method_code == 7000 and item.get("action") == "stop":
+        return True
+    sid = item.get("session_id")
+    return isinstance(sid, str) and await can_dispatch(sn, sid)
 
 
 class DeviceTasksService:
@@ -38,7 +57,19 @@ class DeviceTasksService:
     def _is_zero_corr_id(corr_id: UUID4 | UUID | None) -> bool:
         return corr_id is None or corr_id == settings.task_proc_cfg.zero_corr_id
 
-    # @classmethod
+    async def create_console(self, sn: str, task: TaskCreate, ttl_sec: int) -> None:
+        # Never borrow a DB connection while waiting on MQTT or the browser.
+        deadline = datetime.now(UTC).timestamp() + ttl_sec
+        async with self.session.begin():
+            created = (
+                await self.session.execute(
+                    TasksRepository.console_insert(task, sn, self.org_id, ttl_sec)
+                )
+            ).one_or_none()
+            if created is None:
+                raise ValueError("console_device_unavailable")
+        await self._notify_created(sn, task, created[0], int(created[1]), deadline)
+
     async def create(self, task_create: TaskCreate):
         sn = await DeviceRepo.get_device_sn(
             session=self.session, device_id=task_create.device_id, org_id=self.org_id
@@ -65,7 +96,23 @@ class DeviceTasksService:
         if created is None:
             raise HTTPException(status_code=503, detail="Task could not be persisted")
         db_uuid, created_at = created
-        task = TaskResponse(id=db_uuid, created_at=int(created_at))
+        return await self._notify_created(
+            sn,
+            task_create,
+            db_uuid,
+            int(created_at),
+            created_at + (task_create.ttl or 1) * 60,
+        )
+
+    @staticmethod
+    async def _notify_created(
+        sn: str,
+        task_create: TaskCreate,
+        db_uuid: UUID,
+        created_at: int,
+        deadline: float,
+    ) -> TaskResponse:
+        task = TaskResponse(id=db_uuid, created_at=created_at)
         log.info(
             "Created task id=%s device_id=%s method_code=%s ttl_minutes=%s",
             task.id,
@@ -75,7 +122,7 @@ class DeviceTasksService:
         )
         remaining_seconds = max(
             0.001,
-            created_at + (task_create.ttl or 1) * 60 - datetime.now(UTC).timestamp(),
+            deadline - datetime.now(UTC).timestamp(),
         )
         await send_tsk(sn, task_create, task, expiration=remaining_seconds)
         return task
@@ -278,27 +325,27 @@ class DeviceTasksService:
             method_le = max(method_codes)
         log_rpc_debug(sn, "rpc.req.processing", corr_id=corr_id, method_le=method_le)
         task = await self._select_task(sn, corr_id, method_le, method_codes)
-        t_resp = settings.task_proc_cfg.nop_resp
-        correlation_id = settings.task_proc_cfg.zero_corr_id
-        method_code = "0"
-        expiration = 3 * 60.0
         if task is not None:
-            t_resp = task.model_dump(mode="json")
-            log.info("from DB select task = %s", redact_rpc(t_resp))
-            method_code = str(task.header.method_code)
             claimed = await TasksRepository.task_status_update(
                 self.session, task.id, TaskStatus.LOCK, sn=sn
             )
             if not claimed:
                 task = None
-            else:
-                correlation_id = task.id
-                expiration = (
-                    max(0.001, (task._expires_at - datetime.now(UTC)).total_seconds())
-                    if task._expires_at is not None
-                    else float((task.header.ttl or 1) * 60)
+            elif not await _console_allowed(sn, task):
+                # Prevent a dead interactive command monopolizing service polls.
+                await TasksRepository.task_status_update(
+                    self.session, task.id, TaskStatus.EXPIRED, sn=sn
                 )
+                task = None
         if task is not None:
+            t_resp = task.model_dump(mode="json")
+            method_code = str(task.header.method_code)
+            correlation_id = task.id
+            expiration = (
+                max(0.001, (task._expires_at - datetime.now(UTC)).total_seconds())
+                if task._expires_at is not None
+                else float((task.header.ttl or 1) * 60)
+            )
             log_rpc_debug(
                 sn,
                 "rpc.req.selected",
@@ -393,12 +440,6 @@ class DeviceTasksService:
 
         res_data = redact_rpc(self._normalize_result_payload(res_data))
 
-        log.info(
-            "Mqtt received RESULT ext_id=%d, status_code=%d, parsed result: %s",
-            ext_id,
-            status_code,
-            redact_rpc(res_data),
-        )
         log_rpc_debug(
             sn,
             "rpc.res.processing",
