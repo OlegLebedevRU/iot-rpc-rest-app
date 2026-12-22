@@ -1,15 +1,16 @@
-from datetime import timedelta
-from uuid import uuid4
-from unittest.mock import AsyncMock, patch
 import json
+from datetime import timedelta
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
+
 import pytest
-from core.remote_input.leases import (
-    LeaseRegistry,
-    RedisLeaseRegistry,
-    LeaseConflictError,
-)
 from core import file_manager_navigation as fm
 from core.redis_helper import redis_helper
+from core.remote_input.leases import (
+    LeaseConflictError,
+    LeaseRegistry,
+    RedisLeaseRegistry,
+)
 
 
 @pytest.mark.anyio
@@ -151,7 +152,8 @@ async def test_confirmed_stop_unlocks_only_revoked_files_and_not_a_new_owner(
         7, 10, sn, "user", "user", 60, scope="console", owner_session_id="tab"
     )
     assert await registry.confirm_files_stopped(lease.lease_id)
-    assert (await registry.get_active_by_sn(sn)).lease_id == new.lease_id
+    assert (await registry.get_active(sn, "console")).lease_id == new.lease_id
+    assert await registry.get_active_by_sn(sn) is None
 
 
 @pytest.mark.anyio
@@ -217,8 +219,8 @@ async def test_confirmed_close_waits_for_matching_terminal_result_before_unlock(
 
 
 def test_v1_navigation_and_optional_close_are_rejected():
-    from pydantic import ValidationError
     from api.internal_v1.file_manager import Signal
+    from pydantic import ValidationError
 
     with pytest.raises(ValidationError):
         Signal(action="list", operation_id=uuid4())

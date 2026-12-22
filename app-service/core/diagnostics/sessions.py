@@ -14,6 +14,7 @@ from core.diagnostics.schemas import (
 )
 from core.logging_config import setup_module_logger
 from core.redis_helper import redis_helper
+from core.remote_input.leases import slot
 from core.signals import relay
 
 log = setup_module_logger(__name__, "diagnostics.log")
@@ -72,8 +73,9 @@ class DiagnosticsSessionRegistry:
     ) -> DiagnosticSession | None:
         async with self._lock:
             session = self._sessions.get(self._key(sn, session_id))
-            if session is not None:
-                session.closing = True
+            if session is None or session.closing:
+                return None
+            session.closing = True
             return session
 
     async def remove(self, sn: str, session_id: UUID | str) -> DiagnosticSession | None:
@@ -167,7 +169,10 @@ class OutputRouter(DiagnosticsSessionRegistry):
     async def route_output(self, sn: str, envelope: DeviceOutputEnvelope) -> bool:
         client = redis_helper.get_client()
         route, active = await client.mget(
-            [f"l4d:diag:{sn}:{envelope.session_id}", f"l4d:lease:active:{sn}"]
+            [
+                f"l4d:diag:{sn}:{envelope.session_id}",
+                f"l4d:lease:active:{slot(sn, 'console')}",
+            ]
         )
         if not isinstance(route, str) or not active:
             return False

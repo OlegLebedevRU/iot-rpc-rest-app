@@ -10,7 +10,7 @@ from core.redis_helper import redis_helper
 @pytest.mark.asyncio
 async def test_console_output_is_addressed_deduplicated_and_fenced():
     lease, command = uuid4(), uuid4()
-    key = "l4d:lease:active:desktop"
+    key = "l4d:lease:active:desktop:console"
     client = redis_helper.get_client()
     await client.set(key, str(lease), ex=60)
     owner = ConsoleInbox("desktop", lease)

@@ -71,7 +71,7 @@ Backend знает predefined command IDs и raw aliases, включая `raw_cm
 
 Текущий backend endpoint: `/api/internal/v1/diagnostics/ws/devices/{sn}`. Он скрыт из публичной OpenAPI-схемы. Browser URL, JWT validation и rewrite задаёт внешний доверенный gateway, управляемый отдельно. Браузер не должен назначать доверенные org/role/user headers.
 
-Backend проверяет роль superuser или l4desk_owner, effective org и принадлежность SN. Явная lease проверяется по активности, SN, tenant, scope=console, владельцу и session. l4desk_owner требует явную lease; конфигурация может разрешать implicit lease для superuser.
+MenuBuilder выдаёт доступ ролям 1, 3 и 5 после проверки организации и устройства. Роль 3 принимается только из явного заголовка доверенного портала с идентификатором пользователя. WS требует действующий допуск шлюза, активную аренду console, совпадение SN, организации, пользователя и сессии портала. Отдельный слот console совместим с видео того же владельца и сессии. Файловый менеджер остаётся монопольным. Продление консоли не отправляет CTL агенту экрана. Повторный cancel и отмена чужой команды не публикуют RPC.
 
 | Browser message | Действие |
 | :--- | :--- |

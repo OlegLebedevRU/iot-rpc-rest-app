@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.crud.device_repo import DeviceRepo
 from core.diagnostics.commands import is_known_command
 from core.diagnostics.schemas import (
     BackendErrorMessage,
@@ -22,7 +23,6 @@ from core.diagnostics.schemas import (
     build_stop_log_task,
 )
 from core.diagnostics.sessions import DiagnosticSession, DiagnosticsSessionRegistry
-from core.crud.device_repo import DeviceRepo
 from core.schemas.device_tasks import TaskCreate
 from core.services.device_tasks import DeviceTasksService
 
@@ -102,7 +102,12 @@ class DiagnosticService:
         return session
 
     async def stop_log(self, sn: str, message: StopLogMessage) -> bool:
+        current = await self.registry.get(sn, message.session_id)
+        if current is None or current.kind is not DiagnosticSessionKind.LIVE_LOG:
+            return False
         session = await self.registry.mark_closing(sn, message.session_id)
+        if session is None:
+            return False
         await self.task_sender.send(
             sn,
             build_stop_log_task(
@@ -110,7 +115,7 @@ class DiagnosticService:
             ),
         )
         await self.registry.remove(sn, message.session_id)
-        return session is not None
+        return True
 
     async def exec(self, sn: str, message: ExecDiagnosticMessage) -> DiagnosticSession:
         if not is_known_command(message.command_id):
@@ -141,7 +146,12 @@ class DiagnosticService:
         return session
 
     async def cancel(self, sn: str, message: CancelDiagnosticMessage) -> bool:
+        current = await self.registry.get(sn, message.session_id)
+        if current is None or current.kind is not DiagnosticSessionKind.EXEC:
+            return False
         session = await self.registry.mark_closing(sn, message.session_id)
+        if session is None:
+            return False
         await self.task_sender.send(
             sn,
             build_cancel_task(
@@ -150,7 +160,7 @@ class DiagnosticService:
         )
         # Dispatch is not terminal cleanup. Keep the stream consumer until EOF
         # or the existing session deadline so the browser can observe completion.
-        return session is not None
+        return True
 
     async def close_session(
         self,

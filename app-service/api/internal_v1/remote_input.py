@@ -280,6 +280,22 @@ async def acquire_lease(
         or "unknown"
     )
     scope = body.scope if body else "input"
+    if scope == "console":
+        # A missing role falls back to user for historical video traffic.
+        # Console authority must always come from the trusted portal headers.
+        role_id = request.headers.get("x-role-id")
+        if role_id == "3":
+            if (
+                not session_id
+                or caller_user_id == "unknown"
+                or caller_user_id != extract_caller_user_id(request)
+            ):
+                raise HTTPException(403, "console_owner_required")
+            caller_role = "operator"
+        elif role_id not in ("1", "5"):
+            raise HTTPException(403, "scope_not_allowed")
+        else:
+            caller_role = "superuser" if role_id == "1" else "l4desk_owner"
     ttl_sec = body.ttl_sec if body else None
 
     return await remote_input_service.acquire_lease(

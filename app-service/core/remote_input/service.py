@@ -182,7 +182,7 @@ class RemoteInputService:
             raise HTTPException(status_code=403, detail="use_file_manager_control")
 
         if scope == "console":
-            if not actual_superuser and norm_role != "l4desk_owner":
+            if not actual_superuser and norm_role not in ("l4desk_owner", "operator"):
                 raise HTTPException(status_code=403, detail="scope_not_allowed")
             return
 
@@ -390,6 +390,10 @@ class RemoteInputService:
             touched = await self.leases.touch(lease_id, ttl_sec)
         if touched is None:
             raise HTTPException(status_code=404, detail="lease not found or expired")
+
+        if touched.scope == "console":
+            # The diagnostics socket is fenced by Redis. l4desk has no console lease.
+            return self._build_lease_response(touched, renew_status="server_accepted")
 
         if (
             camera3 or touched.media_channel != "exclusive"
@@ -1378,11 +1382,13 @@ class RemoteInputService:
 
         return await self._confirmed_input(lease, cmd, client_ref, KeyResult, published)
 
-    async def _confirmed_input[T: (
-        ClickResult,
-        ShortcutResult,
-        KeyResult,
-    )](
+    async def _confirmed_input[
+        T: (
+            ClickResult,
+            ShortcutResult,
+            KeyResult,
+        )
+    ](
         self,
         lease: Lease,
         cmd: MouseClickCommand | ShortcutActionCommand | KeyEventCommand,

@@ -32,6 +32,10 @@ def service_env():
 
 def test_l4desk_owner_scope_matrix(service_env):
     srv, _, _, _ = service_env
+    srv._validate_role_and_scope("operator", "console")
+    for role in ("user", "admin", "", "viewer"):
+        with pytest.raises(HTTPException):
+            srv._validate_role_and_scope(role, "console")
     for scope in ("view", "stream", "input", "console"):
         srv._validate_role_and_scope("l4desk_owner", scope)
     with pytest.raises(HTTPException) as denied:

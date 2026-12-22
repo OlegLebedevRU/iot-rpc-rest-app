@@ -6,7 +6,12 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from core.remote_input.leases import LeaseConflictError, LeaseRegistry, mask_user_id
+from core.remote_input.leases import (
+    LeaseConflictError,
+    LeaseRegistry,
+    RedisLeaseRegistry,
+    mask_user_id,
+)
 from core.remote_input.schemas import StreamStopCommand
 
 
@@ -139,7 +144,7 @@ async def test_lease_upgrade_scope():
 
 
 @pytest.mark.asyncio
-async def test_console_mutual_exclusion_with_stream_and_input():
+async def test_console_excludes_other_owner_stream_and_input():
     registry = LeaseRegistry()
 
     # 1. Console blocks stream/input
@@ -510,3 +515,38 @@ async def test_lease_stream_mode_desktop_on_acquire_and_upgrade():
     assert reacquired.scope == "input"
     assert reacquired.stream_mode == "desktop"
     assert reacquired.ttl_sec == 120
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend", [LeaseRegistry, RedisLeaseRegistry])
+@pytest.mark.parametrize("console_first", [False, True])
+async def test_independent_console_for_same_owner_only(backend, console_first):
+    registry = backend()
+    args = {
+        "org_id": 1,
+        "device_id": 42,
+        "sn": "pair",
+        "owner_user_id": "op",
+        "owner_role": "superuser",
+        "ttl_sec": 60,
+        "owner_session_id": "browser",
+    }
+    ordered = ["console", "input"] if console_first else ["input", "console"]
+    leases = {scope: await registry.acquire(**args, scope=scope) for scope in ordered}
+    console, desktop = leases["console"], leases["input"]
+    assert console.lease_id != desktop.lease_id
+    assert (await registry.get_active("pair", "console")).lease_id == console.lease_id
+    assert (await registry.get_active("pair")).lease_id == desktop.lease_id
+    with pytest.raises(LeaseConflictError):
+        await registry.acquire(**args, scope="console")
+    with pytest.raises(LeaseConflictError):
+        await registry.upgrade_scope(console.lease_id, "input")
+    with pytest.raises(LeaseConflictError):
+        await registry.upgrade_scope(desktop.lease_id, "console")
+    await registry.revoke(console.lease_id)
+    assert (await registry.get_active("pair")).lease_id == desktop.lease_id
+    assert await registry.get_active("pair", "console") is None
+    with pytest.raises(LeaseConflictError):
+        await registry.acquire(
+            **(args | {"owner_session_id": "another"}), scope="console"
+        )

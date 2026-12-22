@@ -124,12 +124,28 @@ def lease_blocks_acquire(lease: Lease, now: datetime) -> bool:
 
 
 def slot(sn: str, channel: str) -> str:
-    if sn.endswith(":desktop"):
+    if sn.endswith((":desktop", ":console")):
         raise ValueError("reserved channel suffix")
-    return sn + (":desktop" if channel == "desktop" else "")
+    return f"{sn}:{channel}" if channel in ("desktop", "console") else sn
+
+
+def reservation_slots(
+    sn: str, scope: LeaseScope, channel: str
+) -> tuple[str, str, list[str]]:
+    if scope == "console":
+        channel = "console"
+    elif channel == "console":
+        raise ValueError("reserved console channel")
+    key = slot(sn, channel)
+    siblings = [slot(sn, name) for name in ("exclusive", "desktop", "console")]
+    siblings.remove(key)
+    return channel, key, siblings
 
 
 def check_channel(existing: Lease, scope: LeaseScope, channel: str) -> None:
+    if scope == "console":
+        # Never hand the first tab's release authority to a second tab.
+        raise LeaseConflictError(existing)
     require_compatible_scope(existing, scope)
     if existing.media_channel != channel:
         raise LeaseConflictError(existing)
@@ -147,11 +163,21 @@ def check_sibling(
     if other is None or not lease_blocks_acquire(other, datetime.now(UTC)):
         return
     if not (
-        scope == other.scope == "stream"
+        (
+            (
+                scope == other.scope == "stream"
+                and {channel, other.media_channel} == {"camera", "desktop"}
+            )
+            or (scope == "console" and other.scope in ("stream", "input"))
+            or (
+                other.scope == "console"
+                and other.media_channel == "console"
+                and scope in ("stream", "input")
+            )
+        )
         and session
         and owner
         and owner != "unknown"
-        and {channel, other.media_channel} == {"camera", "desktop"}
         and (org, device, owner, session)
         == (other.org_id, other.device_id, other.owner_user_id, other.owner_session_id)
     ):
@@ -159,6 +185,10 @@ def check_sibling(
 
 
 def require_compatible_scope(lease: Lease, scope: LeaseScope) -> None:
+    if "console" in (lease.scope, scope):
+        if lease.scope != scope:
+            raise LeaseConflictError(lease)
+        return
     if lease.media_channel != "exclusive" and scope != "stream":
         raise LeaseConflictError(lease)
     if (lease.scope == "files" or scope == "files") and lease.scope != scope:
@@ -230,6 +260,8 @@ async def _after_revoke(
     lease: Lease, reason: str, listeners: list[asyncio.Queue[str]]
 ) -> None:
     _notify(listeners, reason)
+    if lease.scope == "console":
+        return
     # Side effects for revoked lease
     from core.remote_input.video_control import video_control
 
@@ -291,18 +323,19 @@ class LeaseRegistry:
     ) -> Lease:
         now = datetime.now(UTC)
         async with self._lock:
-            key = slot(sn, media_channel)
-            sibling = sn if key != sn else slot(sn, "desktop")
-            other_id = self._active_by_sn.get(sibling)
-            check_sibling(
-                self._leases_by_id.get(other_id) if other_id else None,
-                media_channel,
-                scope,
-                org_id,
-                device_id,
-                owner_user_id,
-                owner_session_id,
-            )
+            media_channel, key, siblings = reservation_slots(sn, scope, media_channel)
+            for sibling in siblings:
+                other_id = self._active_by_sn.get(sibling)
+                if other_id:
+                    check_sibling(
+                        self._leases_by_id.get(other_id),
+                        media_channel,
+                        scope,
+                        org_id,
+                        device_id,
+                        owner_user_id,
+                        owner_session_id,
+                    )
             existing_id = self._active_by_sn.get(key)
             if existing_id is not None:
                 existing = self._leases_by_id.get(existing_id)
@@ -759,20 +792,21 @@ class RedisLeaseRegistry:
         media_channel: str = "exclusive",
     ) -> Lease:
         now = datetime.now(UTC)
-        key = slot(sn, media_channel)
+        media_channel, key, siblings = reservation_slots(sn, scope, media_channel)
         active_key = f"l4d:lease:active:{key}"
-        sibling = sn if key != sn else slot(sn, "desktop")
-        sibling_key = f"l4d:lease:active:{sibling}"
+        sibling_keys = [f"l4d:lease:active:{other}" for other in siblings]
         client = self._client
 
         for attempt in range(5):
             try:
                 async with client.pipeline(transaction=True) as pipe:
-                    await pipe.watch(active_key, sibling_key)
-                    existing_id_str, other_id = cast(
-                        list[str | None], await pipe.mget(active_key, sibling_key)
+                    await pipe.watch(active_key, *sibling_keys)
+                    existing_id_str, *others = cast(
+                        list[str | None], await pipe.mget(active_key, *sibling_keys)
                     )
-                    if other_id:
+                    for other_id in others:
+                        if not other_id:
+                            continue
                         other_key = f"l4d:lease:{other_id}"
                         await pipe.watch(other_key)
                         other = await pipe.hgetall(other_key)
