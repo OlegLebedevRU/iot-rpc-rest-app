@@ -67,6 +67,13 @@ Backend знает predefined command IDs и raw aliases, включая `raw_cm
 
 `seq` — неотрицательный номер chunk. `kind`: log/stdout/stderr/status/result/error; encoding: utf-8/base64. EOF и exit code сообщают о завершении, truncated — об ограничении вывода. Legacy envelope без kind адаптируется по stream/eof/exit_code. Маршрутизация использует routing SN + session_id; без активной сессии chunk не доставляется браузеру.
 
+Для l4con отсчёт начинается с 1. Агент с первым номером 0 также поддерживается.
+При разрыве последовательности app1 ждёт недостающие номера до 80 мс, включая случай,
+когда EOF опередил вывод. Непрерывный поток идёт сразу. При потере фрагмента
+браузер увидит исходный разрыв, поздние и повторные фрагменты отбрасываются.
+Буфер переупорядочения и очередь отправки вместе ограничены 128 сообщениями.
+Повторно запускать команду для восстановления вывода нельзя.
+
 ## 🔌 WebSocket control plane
 
 Текущий backend endpoint: `/api/internal/v1/diagnostics/ws/devices/{sn}`. Он скрыт из публичной OpenAPI-схемы. Browser URL, JWT validation и rewrite задаёт внешний доверенный gateway, управляемый отдельно. Браузер не должен назначать доверенные org/role/user headers.

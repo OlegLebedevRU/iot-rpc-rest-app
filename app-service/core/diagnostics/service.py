@@ -6,8 +6,6 @@ from uuid import UUID, uuid4
 
 from core.diagnostics.commands import is_known_command
 from core.diagnostics.schemas import (
-    BackendErrorMessage,
-    BackendStatusMessage,
     CancelDiagnosticMessage,
     DiagnosticRpcTask,
     DiagnosticSessionKind,
@@ -187,22 +185,3 @@ class DiagnosticService:
 
         await self.registry.remove(sn, session_id)
         return True
-
-    async def emit_status(self, session: DiagnosticSession, status: str) -> None:
-        await session.queue.put(
-            BackendStatusMessage(
-                session_id=UUID(str(session.session_id)), status=status
-            )
-        )
-
-    async def emit_error(
-        self,
-        session: DiagnosticSession | None,
-        error: str,
-    ) -> None:
-        if session is not None:
-            await session.queue.put(
-                BackendErrorMessage(
-                    session_id=UUID(str(session.session_id)), error=error
-                )
-            )

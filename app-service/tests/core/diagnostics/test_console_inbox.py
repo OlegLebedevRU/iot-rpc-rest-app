@@ -220,3 +220,47 @@ async def test_forwarder_sends_json_text_and_retires_route_on_eof():
     assert data[1]["eof"] and data[1]["data"] == "тест"
     assert not await can_dispatch("pc", str(session.session_id))
     sender.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_out_reorders_eof_without_delaying_contiguous_frames():
+    session = DiagnosticSession("pc", uuid4(), DiagnosticSessionKind.EXEC, 10)
+    for seq in [1, 3, 3, 2, 2]:
+        assert session.accept(
+            DeviceOutputEnvelope(session_id=session.session_id, seq=seq, eof=seq == 3)
+        )
+        if seq == 3:
+            assert session.queue.qsize() == 1
+    assert session.gap_timer is None
+    assert [session.queue.get_nowait().seq for _ in range(3)] == [1, 2, 3]
+    assert session.queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_permanent_gap_has_bounded_wait_and_late_data_is_discarded():
+    session = DiagnosticSession("pc", uuid4(), DiagnosticSessionKind.EXEC, 10)
+    for seq in [0, 3, 2]:
+        assert session.accept(
+            DeviceOutputEnvelope(session_id=session.session_id, seq=seq, eof=seq == 3)
+        )
+    assert session.queue.get_nowait().seq == 0
+    assert (await asyncio.wait_for(session.queue.get(), 1)).seq == 2
+    assert session.queue.get_nowait().eof
+    assert session.accept(DeviceOutputEnvelope(session_id=session.session_id, seq=1))
+    assert session.queue.empty() and session.gap_timer is None
+
+
+@pytest.mark.asyncio
+async def test_pending_and_ready_output_share_one_budget():
+    session = DiagnosticSession(
+        "pc", uuid4(), DiagnosticSessionKind.EXEC, 10, queue=asyncio.Queue(2)
+    )
+    for seq in [1, 3]:
+        assert session.accept(
+            DeviceOutputEnvelope(session_id=session.session_id, seq=seq)
+        )
+    assert not session.accept(
+        DeviceOutputEnvelope(session_id=session.session_id, seq=4)
+    )
+    assert not session.pending and session.gap_timer is None
+    assert session.queue.get_nowait().error == "output_overflow"

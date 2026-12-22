@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 from core.diagnostics.schemas import (
     BackendErrorMessage,
+    BackendOutputMessage,
     BackendStatusMessage,
     DeviceOutputEnvelope,
     DiagnosticSessionKind,
@@ -32,8 +33,65 @@ class DiagnosticSession:
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     closing: bool = False
     overflowed: bool = False
-    bytes_sent: int = 0
-    seen_seqs: set[int] = field(default_factory=set)
+    pieces: int = 0
+    next_seq: int = 1
+    pending: dict[int, BackendOutputMessage] = field(default_factory=dict)
+    gap_timer: asyncio.TimerHandle | None = None
+
+    def clear_gap(self) -> None:
+        if self.gap_timer is not None:
+            self.gap_timer.cancel()
+            self.gap_timer = None
+        self.pending.clear()
+
+    def _emit(self, message: BackendOutputMessage) -> None:
+        self.queue.put_nowait(message)
+        self.next_seq = message.seq + 1
+
+    def _flush_gap(self) -> None:
+        # A volatile packet can be genuinely lost. Preserve the seq gap for
+        # the viewer and never append late bytes after it or after EOF.
+        for seq in sorted(self.pending):
+            self._emit(self.pending[seq])
+        self.clear_gap()
+
+    def accept(self, envelope: DeviceOutputEnvelope) -> bool:
+        seq = envelope.seq
+        if not self.pieces and seq == 0:
+            self.next_seq = 0
+        if seq < self.next_seq or seq in self.pending:
+            return True
+        if (
+            self.queue.qsize() + len(self.pending) >= self.queue.maxsize
+            or self.pieces >= 65536
+        ):
+            self.overflowed = True
+            self.clear_gap()
+            while not self.queue.empty():
+                self.queue.get_nowait()
+                self.queue.task_done()
+            self.queue.put_nowait(
+                BackendErrorMessage(session_id=self.session_id, error="output_overflow")
+            )
+            return False
+
+        self.pieces += 1
+        message = output_to_backend_message(self.sn, envelope)
+        if seq > self.next_seq:
+            # Concurrent OUT handlers can publish EOF before the last bytes.
+            # Only a gap arms a timer. Later packets never extend the window.
+            self.pending[seq] = message
+            if self.gap_timer is None:
+                self.gap_timer = asyncio.get_running_loop().call_later(
+                    0.08, self._flush_gap
+                )
+        else:
+            self._emit(message)
+            while self.next_seq in self.pending:
+                self._emit(self.pending.pop(self.next_seq))
+            if not self.pending and self.gap_timer is not None:
+                self.clear_gap()
+        return True
 
     @property
     def expires_at(self) -> datetime:
@@ -81,13 +139,17 @@ class DiagnosticsSessionRegistry:
 
     async def remove(self, sn: str, session_id: UUID | str) -> DiagnosticSession | None:
         async with self._lock:
-            return self._sessions.pop(self._key(sn, session_id), None)
+            session = self._sessions.pop(self._key(sn, session_id), None)
+            if session is not None:
+                session.clear_gap()
+            return session
 
     async def remove_all_for_sn(self, sn: str) -> list[DiagnosticSession]:
         async with self._lock:
             removed: list[DiagnosticSession] = []
             for key, session in list(self._sessions.items()):
                 if key[0] == sn:
+                    session.clear_gap()
                     removed.append(self._sessions.pop(key))
             return removed
 
@@ -99,23 +161,7 @@ class DiagnosticsSessionRegistry:
         session = self._sessions.get(self._key(sn, envelope.session_id))
         if session is None or session.overflowed or session.is_expired():
             return False
-        if envelope.seq in session.seen_seqs:
-            return True
-        if session.queue.full() or len(session.seen_seqs) >= 65536:
-            session.overflowed = True
-            while not session.queue.empty():
-                session.queue.get_nowait()
-                session.queue.task_done()
-            session.queue.put_nowait(
-                BackendErrorMessage(
-                    session_id=UUID(str(session.session_id)), error="output_overflow"
-                )
-            )
-            return False
-        session.seen_seqs.add(envelope.seq)
-        session.bytes_sent += len(envelope.data.encode("utf-8"))
-        session.queue.put_nowait(output_to_backend_message(sn, envelope))
-        return True
+        return session.accept(envelope)
 
     async def cleanup_expired(self) -> list[DiagnosticSession]:
         now = datetime.now(UTC)
@@ -125,7 +171,10 @@ class DiagnosticsSessionRegistry:
                 for key, session in self._sessions.items()
                 if session.is_expired(now)
             ]
-            return [self._sessions.pop(key) for key in expired_keys]
+            expired = [self._sessions.pop(key) for key in expired_keys]
+            for session in expired:
+                session.clear_gap()
+            return expired
 
     async def list_active(self) -> list[DiagnosticSession]:
         async with self._lock:
