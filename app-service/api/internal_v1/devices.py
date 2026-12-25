@@ -87,7 +87,8 @@ async def camera_observation(
             Device.is_deleted.is_(False),
             DeviceOrgBind.org_id == org_id,
             DeviceTag.tag == "camera",
-            DeviceTag.value == "openipc",
+            DeviceTag.value.in_(("openipc", "rpi")),
+            DeviceTag.is_deleted.is_(False),
         )
         .limit(1)
     )

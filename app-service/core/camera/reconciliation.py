@@ -6,6 +6,7 @@ import time
 
 from sqlalchemy import select
 
+from core.camera.csi import assigned
 from core.camera.native_contract import MEDIA11, modern_selection
 from core.camera.projection import _NATIVE, observed_camera
 from core.camera.runtime_admission import configuration
@@ -63,6 +64,8 @@ async def remaining(session, device_id: int, identity: dict, running: bool) -> f
         native,
         3 if native and modern_selection(selection) else 2,
     )
+    if camera and "csi" in camera and not await assigned(session, device_id):
+        return 0
     if seconds <= 0 or camera is None:
         return 0
     try:

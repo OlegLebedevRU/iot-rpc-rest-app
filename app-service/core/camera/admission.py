@@ -9,14 +9,15 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from core.camera.contract import REVISION, bounded_json, validate_definition
+from core.camera.csi import validate_csi
 from core.camera.native_contract import (
+    MEDIA12,
+    MEDIA13,
+    MEDIA14,
     validate11,
     validate12,
     validate13,
     validate14,
-    MEDIA12,
-    MEDIA13,
-    MEDIA14,
 )
 from core.config import settings
 from core.models.devices import DeviceConnection, DeviceGauge
@@ -60,6 +61,17 @@ def validate_gauge(payload: Any) -> dict:
                 raise ValueError("camera_observation_duplicate")
             seen.add(observation["source_id"])
         for camera in state.get("cameras", []):
+            if "csi" in camera:
+                validate_csi(camera)
+                if (
+                    len(state["cameras"]) != 1
+                    or len(observations) != 1
+                    or observations[0]["camera_contract_revision"] != MEDIA14
+                    or observations[0]["source_id"] != camera["camera_id"]
+                    or observations[0]["actual_track"]["codec"] != "h264"
+                ):
+                    raise ValueError("invalid_csi_observation")
+                continue
             revision = camera.get("camera_contract_revision")
             if revision is None:
                 continue  # Existing schema_version=1 snapshots remain readable.

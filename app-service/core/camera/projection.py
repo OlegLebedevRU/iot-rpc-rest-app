@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from core.camera.admission import camera_from_gauge, validate_gauge
 from core.camera.contract import REVISION
+from core.camera.csi import assigned
 from core.camera.native_contract import (
     CAPABILITIES,
     CAPABILITIES3,
@@ -128,7 +129,7 @@ def observed_camera(gauge, native_view, native: bool, media_version: int):
             ]
             if native and len(matches) == 1:
                 observation = native_view.check("camera_observation", matches[0])
-                if camera:
+                if camera and "csi" not in camera:
                     camera["actual_track"] = None
             updated = gauge.updated_at
             if updated.tzinfo is None:
@@ -187,6 +188,14 @@ async def camera_capability(
     camera, observation, remaining = observed_camera(
         gauge, native_view, native, media_version
     )
+    if (
+        camera
+        and "csi" in camera
+        and (
+            not native or revision != MEDIA14 or not await assigned(session, device_id)
+        )
+    ):
+        camera, observation, remaining = None, None, 0
     fresh = remaining > 0
     source = observation if native else camera
     actual_track = source.get("actual_track") if source else None

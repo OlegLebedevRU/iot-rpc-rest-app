@@ -1,6 +1,7 @@
 """Build server-authorized bindings from fresh gauge84 and concrete descriptors."""
 
 from core.camera.contract import REVISION, validate_definition
+from core.camera.csi import validate_csi
 from core.camera.native_contract import (
     SELECTED,
     SELECTED3,
@@ -8,8 +9,8 @@ from core.camera.native_contract import (
     SELECTED5,
     modern_selection,
     observation_validator,
-    validate11,
     validate3,
+    validate11,
 )
 from core.camera.runtime_wire import digest
 
@@ -45,12 +46,42 @@ def configuration(
             raise ValueError("camera11_observation_descriptor_mismatch")
     else:
         validate_definition("hevc.schema.json", "camera_descriptor", descriptor)
-    discovery = camera.get("discovery", {})
+    if "csi" in camera:
+        attachment = validate_csi(camera)
+        if (
+            selection != SELECTED5
+            or attachment["board_mac"] != mac
+            or descriptor["tracks"][0]["codec"] != "h264"
+        ):
+            raise ValueError("camera_physical_binding_unverified")
+        path = f"csi/{attachment['generation']}"
+    else:
+        path = port2_path(camera, mac)
     if (
         camera.get("camera_contract_revision") != REVISION
         or descriptor["source_id"] != camera["camera_id"]
         or (not native and descriptor["tracks"][0] != camera.get("actual_track"))
-        or discovery.get("state") != "ready"
+    ):
+        raise ValueError("camera_physical_binding_unverified")
+    result = {
+        "descriptor": descriptor,
+        "binding": {
+            "source_id": descriptor["source_id"],
+            "physical_camera_mac": mac,
+            "path_generation": f"{path}/{descriptor['geometry_generation']}",
+            "codec": descriptor["tracks"][0]["codec"],
+            "descriptor_sha256": digest(descriptor),
+        },
+    }
+    if native:
+        result.update(selection=selection, observation=observation)
+    return result
+
+
+def port2_path(camera, mac):
+    discovery = camera.get("discovery", {})
+    if (
+        discovery.get("state") != "ready"
         or discovery.get("physical_port") != 2
         or not any(
             candidate["mac"] == mac
@@ -60,16 +91,4 @@ def configuration(
         )
     ):
         raise ValueError("camera_physical_binding_unverified")
-    result = {
-        "descriptor": descriptor,
-        "binding": {
-            "source_id": descriptor["source_id"],
-            "physical_camera_mac": mac,
-            "path_generation": f"port2/{discovery['generation']}/{descriptor['geometry_generation']}",
-            "codec": descriptor["tracks"][0]["codec"],
-            "descriptor_sha256": digest(descriptor),
-        },
-    }
-    if native:
-        result.update(selection=selection, observation=observation)
-    return result
+    return f"port2/{discovery['generation']}"
