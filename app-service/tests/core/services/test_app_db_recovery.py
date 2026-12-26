@@ -25,6 +25,9 @@ def test_classification_preserves_cancellation_and_constraints():
         original_exception=asyncio.CancelledError(),
     )
     assert db.classify_driver_error(context) is None
+    context.original_exception = ConnectionResetError()
+    context.is_pre_ping = True
+    assert db.classify_driver_error(context) is None
     assert not db.temporary_failure(asyncpg.UniqueViolationError())
     assert db.temporary_failure(asyncpg.LockNotAvailableError())
 
@@ -176,10 +179,19 @@ async def test_real_pool_timeout_command_disconnect_and_recovery():
         connect_args={"command_timeout": 0.3},
     )
     try:
-        async with helper.engine.connect():
+        async with helper.engine.connect() as held:
+            pid = await held.scalar(text("SELECT pg_backend_pid()"))
             with pytest.raises(db.DatabaseUnavailable):
                 async with helper.engine.connect():
                     pytest.fail("Pool exceeded configured budget")
+        # Drop a checked-in connection. Pre-ping must repair it on first use.
+        admin = await asyncpg.connect(url.replace("postgresql+asyncpg:", "postgresql:"))
+        try:
+            assert await admin.fetchval("SELECT pg_terminate_backend($1, 2000)", pid)
+        finally:
+            await admin.close()
+        async with helper.engine.connect() as recovered:
+            assert await recovered.scalar(text("SELECT pg_backend_pid()")) != pid
         for sql in (
             "SELECT pg_sleep(5)",
             "SELECT pg_terminate_backend(pg_backend_pid())",

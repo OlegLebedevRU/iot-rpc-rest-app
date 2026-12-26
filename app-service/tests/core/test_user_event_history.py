@@ -3,26 +3,18 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import secrets
-import json
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from fastapi import FastAPI
-from fastapi_pagination import add_pagination
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, text, update
-from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.pool import NullPool
-
 from api.api_v1.api_depends import get_org_id_dependency
 from api.api_v1.device_events import router as public_router
 from api.internal_v1.device_events import router as internal_router
@@ -33,6 +25,13 @@ from core.models.device_events import DeviceEventOffset
 from core.schemas.device_events import DevEventBody, UserEventSearchRequest
 from core.services.device_events import DeviceEventsService
 from core.services.device_events_collect import DeviceEventsCollect
+from fastapi import FastAPI
+from fastapi_pagination import add_pagination
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select, text, update
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 
 @pytest.fixture
@@ -124,7 +123,12 @@ async def test_transfer_unknown_history_and_duplicate_owner(event_db):
         ] == [first.id]
         await session.execute(update(DeviceOrgBind).values(org_id=2))
         await session.commit()
-        assert [item.id for item in (await svc.search_user_events(UserEventSearchRequest(device_id=70001))).items] == [first.id]
+        assert [
+            item.id
+            for item in (
+                await svc.search_user_events(UserEventSearchRequest(device_id=70001))
+            ).items
+        ] == [first.id]
         assert not await EventRepository.add_event(session, event(1))
         await session.refresh(first)
         assert first.org_id == 1
@@ -159,7 +163,8 @@ async def test_transfer_unknown_history_and_duplicate_owner(event_db):
 async def test_filters_cursor_and_independent_readers(event_db):
     factory, _ = event_db
     external = str(uuid4())
-    same_time = datetime.now(UTC)
+    # Match the column's TIMESTAMPTZ(3) precision at the exclusive upper bound.
+    same_time = datetime.now(UTC).replace(microsecond=123000)
     async with factory() as session:
         for n in range(1, 5):
             assert await EventRepository.add_event(

@@ -77,6 +77,8 @@ def classify_driver_error(context: ExceptionContext) -> Exception | None:
     # which may share the same request-scoped session.
     if not isinstance(context.original_exception, Exception):
         return None  # Preserve cancellation and shutdown.
+    if context.is_pre_ping and context.is_disconnect:
+        return None  # Let SQLAlchemy replace a stale connection on checkout.
     exc = context.sqlalchemy_exception or context.original_exception
     if not isinstance(exc, DatabaseUnavailable) and (
         context.is_disconnect or temporary_failure(exc)
@@ -96,7 +98,7 @@ class TimedPool(AsyncAdaptedQueuePool):
             return super().connect()
         except Exception as exc:
             failure = type(exc.__cause__ or exc).__name__
-            if isinstance(exc, PoolTimeout):
+            if not isinstance(exc, DatabaseUnavailable) and temporary_failure(exc):
                 raise DatabaseUnavailable from exc
             raise
         finally:
