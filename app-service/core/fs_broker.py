@@ -2,10 +2,13 @@
 import logging
 
 from faststream.rabbit.fastapi import RabbitRouter
-from core.config import settings, mask_amqp_url
+
+from core.config import mask_amqp_url, settings
+from core.db_resilience import DatabaseTraceFilter
 from core.logging_config import setup_module_logger
 
 log = setup_module_logger(__name__, "broker_core.log")
+log.addFilter(DatabaseTraceFilter())
 logging.getLogger("logger_proxy").setLevel(logging.WARNING)
 # Log the (possibly rewritten) URL — password is masked for safety.
 _masked_url = mask_amqp_url(str(settings.faststream.url))

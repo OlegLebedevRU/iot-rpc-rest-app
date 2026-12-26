@@ -20,6 +20,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from config.tags import TAGS_METADATA
 from core import settings
 from core.config import mask_amqp_url
+from core.db_resilience import DatabaseUnavailable
 from core.fs_broker import fs_router
 from core.logging_config import setup_module_logger
 from core.models import db_helper
@@ -32,7 +33,7 @@ from core.services.terminal_inventory_delivery import (
     delivery_loop as inventory_delivery_loop,
 )
 from core.topologys.declare import check_consumers, declare_x_q
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, WebSocket
 from fastapi.openapi.docs import (
     get_redoc_html,
     get_swagger_ui_html,
@@ -41,6 +42,7 @@ from fastapi.openapi.docs import (
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi_pagination import add_pagination
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 log = setup_module_logger(__name__, "app_create_app.log")
 logging.getLogger("logger_proxy").disabled = True
@@ -394,6 +396,29 @@ def create_app(create_custom_static_urls: bool = True) -> FastAPI:
         redoc_url=None,
     )
     add_pagination(app)
+
+    @app.get("/ready", include_in_schema=False)
+    async def ready() -> JSONResponse:
+        try:
+            async with asyncio.timeout(3), db_helper.engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+        except DatabaseUnavailable, SQLAlchemyError, OSError:
+            return JSONResponse(
+                {"status": "unavailable"}, 503, headers={"Cache-Control": "no-store"}
+            )
+        return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
+
+    @app.exception_handler(DatabaseUnavailable)
+    async def unavailable(request: Request | WebSocket, exc: DatabaseUnavailable):
+        if isinstance(request, WebSocket):
+            await request.close(code=1013)
+            return
+        headers = {"Cache-Control": "no-store"}
+        # A POST creating a device command has no idempotency key.
+        if request.method in {"GET", "HEAD"}:
+            headers["Retry-After"] = "5"
+        return JSONResponse({"detail": "database_unavailable"}, 503, headers=headers)
+
     app.include_router(api_router)
     # The application lifespan already owns broker startup, retries and shutdown.
     fs_router.fastapi_config.set_application(app)

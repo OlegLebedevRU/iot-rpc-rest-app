@@ -625,6 +625,7 @@ async def camera_runtime_loop(runtime: CameraRuntime, wait=None) -> None:
     if not runtime.owns_issuer:
         raise ValueError("camera_client_cannot_own_issuer")
     delay = 0.1
+    next_failure_log = 0.0
     reconcile_at = 0.0
     hints = set()
     while True:
@@ -668,7 +669,11 @@ async def camera_runtime_loop(runtime: CameraRuntime, wait=None) -> None:
         except Exception:
             failed = True
             runtime.clocks.clear()
-            log.exception("Camera runtime pump failed")
+            if time.monotonic() >= next_failure_log:
+                log.exception("Camera runtime pump failed")
+                next_failure_log = time.monotonic() + 60
+        else:
+            next_failure_log = 0.0
         runtime.worker_progress = time.monotonic()
         delay = min(5, max(1, delay * 2)) if failed else 0.1
         if wait is None:

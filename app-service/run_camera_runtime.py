@@ -43,6 +43,7 @@ async def run_worker() -> None:
         url=str(settings.db.url),
         pool_size=1,
         max_overflow=0,
+        retry_connect=False,  # The issuer loop already backs off within its watchdog.
         pool_timeout=5,
         connect_args={
             "timeout": 5,

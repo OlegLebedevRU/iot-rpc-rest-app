@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import time
@@ -9,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core import settings
 from core.crud.dev_events_repo import EventRepository
 from core.crud.device_repo import DeviceRepo
+from core.db_resilience import temporary_failure
 from core.logging_config import setup_module_logger
 from core.schemas.device_events import DevEventBody
 from core.services.device_task_processing import send_eva
@@ -42,7 +44,7 @@ def _parse_dev_timestamp(raw) -> int:
 
 
 class DeviceEventsCollect:
-    def __init__(self, session, sn: str = None, org_id: int = 0):
+    def __init__(self, session, sn: str | None = None, org_id: int = 0):
         self.session: AsyncSession = session
         self.sn = sn
         self.org_id = org_id
@@ -57,23 +59,22 @@ class DeviceEventsCollect:
             return False
         if event_type_code in settings.webhook.gauge_event_types:
             return False
-        if dev_event_id is None or dev_event_id == 0:
-            return False
-        return True
+        return not (dev_event_id is None or dev_event_id == 0)
+
+    async def _lookup_device(self) -> int | None:
+        # Keep this delivery unacknowledged. Only repeat the read before any
+        # event writes, never the billing, commit, webhook or EVA.
+        for delay in (0.5, 2, None):
+            try:
+                return await DeviceRepo.get_device_id(session=self.session, sn=self.sn)
+            except Exception as exc:
+                if delay is None or not temporary_failure(exc):
+                    raise
+                await self.session.rollback()
+                await asyncio.sleep(delay)
+        raise AssertionError("unreachable")
 
     async def add(self, msg, corr_id: UUID | str | None = None):
-        try:
-            dev_id = await DeviceRepo.get_device_id(session=self.session, sn=self.sn)
-        except Exception as e:
-            log.info(
-                "Mqtt received EVENT: <dev.%s.evt>, error select device_id, error= =%s",
-                self.sn,
-                e,
-            )
-            return
-        if dev_id is None:
-            return
-
         msg_headers = getattr(msg, "headers", {})
         event_type_code = int(msg_headers.get("event_type_code", 0))
         dev_event_id = int(msg_headers.get("dev_event_id", 0))
@@ -84,6 +85,21 @@ class DeviceEventsCollect:
 
         # Проверяем, нужно ли отправлять EVA
         needs_eva = self._needs_eva(event_type_code, dev_event_id)
+
+        try:
+            dev_id = await self._lookup_device()
+        except Exception:
+            if needs_eva:
+                await send_eva(
+                    sn=self.sn,
+                    event_type_code=event_type_code,
+                    dev_event_id=dev_event_id,
+                    corr_id=corr_id,
+                    status="error",
+                )
+            raise
+        if dev_id is None:
+            return
 
         try:
             payload_dict = json.loads(msg.body.decode()) if msg.body else {}
@@ -138,7 +154,7 @@ class DeviceEventsCollect:
                     "EVT processing error: <dev.%s.evt>, dev_event_id=%d, error=%s",
                     self.sn,
                     dev_event_id,
-                    e,
+                    type(e).__name__,
                 )
                 if needs_eva:
                     await send_eva(
@@ -148,7 +164,7 @@ class DeviceEventsCollect:
                         corr_id=corr_id,
                         status="error",
                     )
-                return
+                raise
 
             log.info(
                 "EVT result: <dev.%s.evt> is_new=%s, dev_id=%d, "

@@ -210,6 +210,10 @@ class DatabaseConfig(BaseModel):
     echo_pool: bool = False
     pool_size: int = 50
     max_overflow: int = 10
+    pool_timeout: float = Field(default=2, gt=0, le=10)
+    connect_timeout: float = Field(default=2, gt=0, le=5)
+    command_timeout: float = Field(default=10, gt=0, le=60)
+    pool_recycle: int = Field(default=300, ge=30, le=3600)
     limit_tasks_result: int = 1000
     naming_convention: dict[str, str] = {
         "ix": "ix_%(column_0_label)s",

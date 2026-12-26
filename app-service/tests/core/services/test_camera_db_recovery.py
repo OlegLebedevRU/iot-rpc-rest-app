@@ -22,6 +22,7 @@ async def test_command_timeout_and_backend_disconnect_recover():
         url=os.environ["CAMERA_TEST_DB_URL"],
         pool_size=1,
         max_overflow=0,
+        retry_connect=False,
         pool_timeout=1,
         connect_args={"timeout": 2, "command_timeout": 0.2},
     )

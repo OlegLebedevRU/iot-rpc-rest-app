@@ -2,9 +2,11 @@ import json
 import logging
 from datetime import UTC, datetime
 
+from faststream.middlewares import AckPolicy
 from faststream.rabbit.fastapi import RabbitMessage
 
 from core.crud.device_repo import DeviceRepo
+from core.db_resilience import DatabaseUnavailable
 from core.diagnostics.mqtt_bridge import handle_device_output_message
 from core.fs_broker import fs_router
 from core.logging_config import log_rpc_debug, setup_module_logger
@@ -69,6 +71,9 @@ async def _publish_billing_for_sn(
             counter_type=counter_type,
             payload_bytes=payload_bytes,
         )
+    except DatabaseUnavailable:
+        # A failed billing read must not leave the main handler in a failed transaction.
+        await session.rollback()
     except Exception as e:  # noqa: BLE001 - billing cannot discard device messages
         log.debug("Billing %s publish error (non-critical): %r", counter_type, e)
 
@@ -85,7 +90,7 @@ if _REGISTER_SUBSCRIBERS:
         await accept_result(sn, msg.body)
 
     # === Регистрация подписчиков ===
-    @fs_router.subscriber(q_evt)
+    @fs_router.subscriber(q_evt, ack_policy=AckPolicy.REJECT_ON_ERROR)
     async def add_one_event(
         msg: RabbitMessage,
         session: Session_dep,
